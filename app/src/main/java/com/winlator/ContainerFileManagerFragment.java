@@ -70,11 +70,28 @@ public class ContainerFileManagerFragment extends BaseFileManagerFragment<FileIn
     }
 
     @Override
+    protected void applyFileFilter(String query) {
+        // Re-populate with the current filter (refreshContent reads getSearchFilter()).
+        refreshContent();
+    }
+
+    @Override
     public void refreshContent() {
         super.refreshContent();
 
         FileInfo parent = !folderStack.isEmpty() ? folderStack.peek() : null;
         ArrayList<FileInfo> files = manager.loadFiles(container, parent);
+        // Apply search filter (TalkBack compatible, English)
+        String q = getSearchFilter();
+        if (q != null && !q.isEmpty()) {
+            ArrayList<FileInfo> filtered = new ArrayList<>();
+            for (FileInfo f : files) {
+                if (f.name != null && f.name.toLowerCase(java.util.Locale.ROOT).contains(q)) {
+                    filtered.add(f);
+                }
+            }
+            files = filtered;
+        }
         recyclerView.setAdapter(new FileInfoAdapter(files));
         emptyTextView.setVisibility(files.isEmpty() ? View.VISIBLE : View.GONE);
         updateActionBarTitle();

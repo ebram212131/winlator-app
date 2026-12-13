@@ -240,6 +240,10 @@
     <string name="logs_exported_to">Logs exported to</string>
     <string name="general">General</string>
     <string name="startup_selection">Startup Selection</string>
+    <string name="enable_accessibility">Enable Accessibility</string>
+    <string name="enable_accessibility_desc">Run the Wine accessibility agent (orca-wine-bridge) inside the container so screen readers can read Wine apps.</string>
+    <string name="search_files">Search files</string>
+    <string name="search_hint">Type to filter…</string>
     <string name="wine_debug_channel">Wine Debug Channel</string>
     <string name="save_logs_to_file">Save logs to file</string>
     <string name="new_folder">New Folder</string>

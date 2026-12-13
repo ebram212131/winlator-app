@@ -80,6 +80,20 @@ public abstract class BaseFileManagerFragment<T> extends Fragment {
         pasteButton = rootView.findViewById(R.id.BTPaste);
         pasteButton.setOnClickListener((v) -> pasteFiles());
 
+        // TalkBack-compatible search box: filters files as you type (English).
+        androidx.appcompat.widget.SearchView searchView = rootView.findViewById(R.id.SearchView);
+        if (searchView != null) {
+            searchView.setOnQueryTextListener(new androidx.appcompat.widget.SearchView.OnQueryTextListener() {
+                @Override
+                public boolean onQueryTextSubmit(String query) { return false; }
+                @Override
+                public boolean onQueryTextChange(String newText) {
+                    applyFileFilter(newText);
+                    return true;
+                }
+            });
+        }
+
         if (itemDecoration == null) {
             Context context = getContext();
             itemDecoration = new DividerItemDecoration(context, DividerItemDecoration.VERTICAL);
@@ -133,6 +147,28 @@ public abstract class BaseFileManagerFragment<T> extends Fragment {
         else if (viewStyle == ViewStyle.GRID) {
             menuItem.setIcon(R.drawable.icon_action_bar_list);
         }
+    }
+
+    /** Current search filter (lowercase, empty means show all). */
+    private String searchFilter = "";
+
+    /** Hook for subclasses to expose their adapter to the filter. */
+    protected RecyclerView.Adapter<?> getFileAdapter() {
+        return recyclerView != null ? recyclerView.getAdapter() : null;
+    }
+
+    /**
+     * Called by the SearchView as the user types. Subclasses override
+     * this to filter the file list in real time (TalkBack compatible).
+     */
+    protected void applyFileFilter(String query) {
+        searchFilter = query == null ? "" : query.toLowerCase(java.util.Locale.ROOT);
+        // Default: nothing to do here; subclasses with an adapter
+        // override applyFileFilter to re-populate the list.
+    }
+
+    protected String getSearchFilter() {
+        return searchFilter;
     }
 
     public void refreshContent() {

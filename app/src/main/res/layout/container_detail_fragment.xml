@@ -519,6 +519,21 @@
                             android:id="@+id/SWinVersion" />
                     </LinearLayout>
 
+                    <LinearLayout style="@style/FieldSet">
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="@string/enable_accessibility" />
+
+                        <androidx.appcompat.widget.SwitchCompat
+                            android:id="@+id/SWAccessibility"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:textOff=""
+                            android:textOn=""
+                            android:contentDescription="@string/enable_accessibility_desc" />
+                    </LinearLayout>
+
                     <TextView
                         style="@style/FieldSetLabel"
                         android:text="@string/system" />

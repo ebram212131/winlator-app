@@ -28,6 +28,8 @@ import androidx.preference.PreferenceManager;
 
 import com.google.android.material.navigation.NavigationView;
 import com.winlator.alsaserver.ALSAClient;
+import com.winlator.accessibility.AccessibilitySupervisor;
+import com.winlator.accessibility.PrismSpeechSink;
 import com.winlator.container.AudioDrivers;
 import com.winlator.container.Container;
 import com.winlator.container.ContainerManager;
@@ -519,6 +521,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
             if (!envVars.has("WINEESYNC")) envVars.put("WINEESYNC", "1");
 
             guestProgramLauncherComponent.setBox64Preset(shortcut != null ? shortcut.getExtra("box64Preset", container.getBox64Preset()) : container.getBox64Preset());
+            guestProgramLauncherComponent.setAccessibilityEnabled(container.getAccessibilityEnabled());
         }
 
         environment = new XEnvironment(this, rootFS);
@@ -568,6 +571,15 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
             overrideEnvVars = null;
         }
         environment.startEnvironmentComponents();
+
+        // Start the accessibility supervisor if the container has it enabled.
+        // When the guest's Wine starts, orca-wine-bridge connects to our TCP
+        // socket and reports a11y events (mirrors GNU/Linux AT-SPI model).
+        if (container != null && container.getAccessibilityEnabled()) {
+            AccessibilitySupervisor supervisor = AccessibilitySupervisor.getInstance();
+            supervisor.setSpeechSink(new PrismSpeechSink(this));
+            supervisor.start();
+        }
 
         winHandler.start();
         envVars.clear();
