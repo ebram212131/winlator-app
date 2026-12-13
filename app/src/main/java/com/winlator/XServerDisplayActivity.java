@@ -573,12 +573,15 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
         environment.startEnvironmentComponents();
 
         // Start the accessibility supervisor if the container has it enabled.
-        // When the guest's Wine starts, orca-wine-bridge connects to our TCP
-        // socket and reports a11y events (mirrors GNU/Linux AT-SPI model).
+        // The supervisor binds a Unix domain socket inside the container
+        // root (bind-mounted into the guest's proot namespace) — no TCP
+        // port is occupied on the host. The guest's orca-wine-bridge
+        // agent connects to the socket path given by WINE_A11Y_SOCKET_PATH
+        // and reports a11y events (mirrors AT-SPI on GNU/Linux).
         if (container != null && container.getAccessibilityEnabled()) {
             AccessibilitySupervisor supervisor = AccessibilitySupervisor.getInstance();
             supervisor.setSpeechSink(new PrismSpeechSink(this));
-            supervisor.start();
+            supervisor.start(rootPath);
         }
 
         winHandler.start();

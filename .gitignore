@@ -13,3 +13,18 @@
 .externalNativeBuild
 .cxx
 local.properties
+# Build outputs
+/app/build
+/build
+/.cxx
+/app/.cxx
+/app/.externalNativeBuild
+/.externalNativeBuild
+
+# Local libs (kept tracked, but make sure we don't accidentally add other jars)
+# (intentionally NOT ignored: app/libs/prism-classes.jar and
+#  app/src/main/jniLibs/*/libprism.so are committed — they are the
+#  official Prism Android bindings needed to build.)
+
+# Keystore (committed for reproducible signed builds)
+# (intentionally NOT ignored: app/winlator-a11y.keystore)

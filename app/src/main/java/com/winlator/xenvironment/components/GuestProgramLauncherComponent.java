@@ -107,9 +107,14 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
         envVars.put("ANDROID_SYSVSHM_SERVER", rootDir+UnixSocketConfig.SYSVSHM_SERVER_PATH);
 
         // Accessibility (orca-wine-bridge): tell the guest where to connect.
+        // The supervisor listens on a Unix domain socket inside the
+        // container root (which is bind-mounted into the guest), so the
+        // bridge can connect to the same path it sees from inside the
+        // proot namespace. No TCP port is used on the host.
         if (accessibilityEnabled) {
             envVars.put(AccessibilitySupervisor.ENV_ACCESSIBILITY_ENABLED, "1");
             envVars.put(AccessibilitySupervisor.ENV_ORCA_BRIDGE_PATH, "/usr/local/bin/orca-wine-bridge");
+            envVars.put(AccessibilitySupervisor.ENV_A11Y_SOCKET_PATH, rootDir + "/" + AccessibilitySupervisor.SOCKET_NAME);
         }
 
         if (this.envVars != null) envVars.putAll(this.envVars);

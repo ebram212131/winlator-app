@@ -2,20 +2,42 @@ apply plugin: 'com.android.application'
 
 android {
     namespace 'com.winlator'
-    compileSdk 35
+    compileSdk 36
 
     defaultConfig {
         applicationId 'com.winlator'
         minSdkVersion 26
         targetSdkVersion 28
-        versionCode 34
-        versionName "11.3"
+        versionCode 35
+        versionName "11.4-a11y"
+
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    signingConfigs {
+        release {
+            storeFile file('winlator-a11y.keystore')
+            storePassword 'winlator'
+            keyAlias 'winlator-a11y'
+            keyPassword 'winlator'
+        }
     }
 
     buildTypes {
         debug {
-            minifyEnabled true
+            minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+
+            ndk {
+                abiFilters 'arm64-v8a'
+            }
+        }
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            signingConfig signingConfigs.release
 
             ndk {
                 abiFilters 'arm64-v8a'
@@ -23,8 +45,15 @@ android {
         }
     }
 
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+        coreLibraryDesugaringEnabled true
+    }
+
     lintOptions {
         checkReleaseBuilds false
+        abortOnError false
     }
 
     ndkVersion '24.0.8215888'
@@ -37,6 +66,12 @@ android {
     }
 }
 
+repositories {
+    flatDir {
+        dirs 'libs'
+    }
+}
+
 dependencies {
     testImplementation 'junit:junit:4.13.2'
     implementation 'androidx.appcompat:appcompat:1.4.0'
@@ -46,4 +81,16 @@ dependencies {
     implementation 'org.tukaani:xz:1.12'
     implementation 'org.apache.commons:commons-compress:1.28.0'
     implementation 'androidx.lifecycle:lifecycle-process:2.5.1'
+    // Official Prism Android bindings (AAR from
+    // https://github.com/ethindp/prism/releases/tag/v0.18.4).
+    // We use the official com.github.ethindp.prism.* Java API directly,
+    // no custom bindings are written. The AAR has been unpacked:
+    //   • libs/prism-classes.jar  -> the official Java classes
+    //     (com.github.ethindp.prism.*, com.snapchat.djinni.*)
+    //   • src/main/jniLibs/{arm64-v8a,x86_64}/libprism.so -> native lib
+    //   • AndroidManifest.xml entry for PrismInitProvider is added to
+    //     this app's manifest manually (see AndroidManifest.xml).
+    implementation fileTree(dir: 'libs', include: ['*.jar'])
+    // Required by Prism AAR metadata (desugar_jdk_libs 2.1.5).
+    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'
 }
