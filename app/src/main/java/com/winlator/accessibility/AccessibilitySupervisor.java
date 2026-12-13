@@ -172,6 +172,21 @@ public final class AccessibilitySupervisor {
         if (speechSink != null) speechSink.speak(text);
     }
 
+    /**
+     * Cancel any in-progress speech — mirrors NVDA's {@code speech.cancelSpeech()}
+     * which fires when the user presses Ctrl (alone) or any ordinary key.
+     *
+     * Calls {@link PrismSpeechSink#stop()} which flushes the TTS queue
+     * (QUEUE_FLUSH) and stops any current utterance.
+     */
+    public void cancelSpeech() {
+        if (!running.get()) return;
+        if (speechSink instanceof PrismSpeechSink) {
+            try { ((PrismSpeechSink) speechSink).stop(); }
+            catch (Throwable ignored) {}
+        }
+    }
+
     /** Tell the bridges to shut down gracefully. */
     public void requestExit() {
         for (LocalSocket s : clients) {

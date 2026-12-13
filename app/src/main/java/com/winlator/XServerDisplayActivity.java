@@ -814,6 +814,20 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        // NVDA-style speech cancellation: when Ctrl (left or right) is pressed
+        // or released, cancel any in-progress speech so the user can interrupt
+        // a long utterance exactly like on desktop NVDA (speech.cancelSpeech()
+        // fires on key-down in source/keyboardHandler.py). The key is NOT
+        // consumed — it still reaches Wine via xServer.keyboard below.
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            int kc = event.getKeyCode();
+            if (kc == KeyEvent.KEYCODE_CTRL_LEFT || kc == KeyEvent.KEYCODE_CTRL_RIGHT) {
+                AccessibilitySupervisor supervisor = AccessibilitySupervisor.getInstance();
+                if (supervisor.isRunning()) {
+                    supervisor.cancelSpeech();
+                }
+            }
+        }
         return (!inputControlsView.onKeyEvent(event) && !winHandler.onKeyEvent(event) && xServer.keyboard.onKeyEvent(event)) ||
                (!ExternalController.isGameController(event.getDevice()) && super.dispatchKeyEvent(event));
     }
