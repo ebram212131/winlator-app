@@ -18,6 +18,7 @@ import android.widget.ArrayAdapter;
 import android.widget.CheckBox;
 import android.widget.FrameLayout;
 import android.widget.Spinner;
+import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -580,8 +581,23 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
         // and reports a11y events (mirrors AT-SPI on GNU/Linux).
         if (container != null && container.getAccessibilityEnabled()) {
             AccessibilitySupervisor supervisor = AccessibilitySupervisor.getInstance();
-            supervisor.setSpeechSink(new PrismSpeechSink(this));
+            // Pass the activity's decor view to PrismSpeechSink so that,
+            // when TalkBack (or any spoken-feedback screen reader) is
+            // running, utterances are routed through
+            // View.announceForAccessibility — i.e. TalkBack speaks them
+            // instead of a parallel Android TTS engine. When no screen
+            // reader is active, Prism's AndroidTextToSpeechBackend is
+            // used. This mirrors PRISM's "pick the best backend: the
+            // user's screen reader if one is running, or a speech engine
+            // otherwise" design (see github.com/ethindp/prism README).
+            View decorView = getWindow().getDecorView();
+            supervisor.setSpeechSink(new PrismSpeechSink(this, decorView));
             supervisor.start(rootPath);
+            // Visual feedback too: a Toast confirms accessibility is on,
+            // so users without TTS/TalkBack still see that the toggle took
+            // effect. The supervisor's start() also speaks an audible
+            // "Accessibility enabled." greeting.
+            Toast.makeText(this, R.string.accessibility_enabled_toast, Toast.LENGTH_SHORT).show();
         }
 
         winHandler.start();

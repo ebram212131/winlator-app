@@ -7,6 +7,7 @@ import com.winlator.core.StringUtils;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -206,111 +207,119 @@ public abstract class MSLink {
     }
 
     public static LinkInfo extractLinkInfo(File linkFile) {
-        byte[] bytes = FileUtils.read(linkFile);
-        if (bytes == null) return null;
+        try {
+            byte[] bytes = FileUtils.read(linkFile);
+            if (bytes == null) return null;
 
-        ByteBuffer data = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
-        if (data.get() != 0x4c || data.get() != 0x00 || data.get() != 0x00 || data.get() != 0x00) return null;
+            ByteBuffer data = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+            if (data.get() != 0x4c || data.get() != 0x00 || data.get() != 0x00 || data.get() != 0x00) return null;
 
-        int LinkFlags = data.getInt(0x0014);
-        int IconIndex = data.getInt(0x0038);
-        data.position(0x004c);
+            int LinkFlags = data.getInt(0x0014);
+            int IconIndex = data.getInt(0x0038);
+            data.position(0x004c);
 
-        String driveLetter = "";
-        String path = "";
-        boolean isDirectory = false;
-        LinkInfo linkInfo = null;
+            String driveLetter = "";
+            String path = "";
+            boolean isDirectory = false;
+            LinkInfo linkInfo = null;
 
-        if ((LinkFlags & HasLinkTargetIDList) != 0) {
-            short IDListSize = data.getShort();
-            final byte[] prefixOfDirectory = new byte[]{0x31, 0x00, 0x00, 0x00, 0x00, 0x00};
-            final byte[] prefixOfArchive = new byte[]{0x32, 0x00, 0x00, 0x00, 0x00, 0x00};
+            if ((LinkFlags & HasLinkTargetIDList) != 0) {
+                short IDListSize = data.getShort();
+                final byte[] prefixOfDirectory = new byte[]{0x31, 0x00, 0x00, 0x00, 0x00, 0x00};
+                final byte[] prefixOfArchive = new byte[]{0x32, 0x00, 0x00, 0x00, 0x00, 0x00};
 
-            while (IDListSize > 2) {
-                short ItemIDSize = data.getShort();
-                byte[] ItemData = new byte[ItemIDSize - 2];
-                data.get(ItemData);
+                while (IDListSize > 2) {
+                    short ItemIDSize = data.getShort();
+                    byte[] ItemData = new byte[ItemIDSize - 2];
+                    data.get(ItemData);
 
-                if (ArrayUtils.startsWith(prefixOfDirectory, ItemData)) {
-                    String filename = StringUtils.fromANSIString(Arrays.copyOfRange(ItemData, 12, ItemData.length));
-                    path += (!path.isEmpty() ? "\\" : "")+filename;
-                    isDirectory = true;
+                    if (ArrayUtils.startsWith(prefixOfDirectory, ItemData)) {
+                        String filename = StringUtils.fromANSIString(Arrays.copyOfRange(ItemData, 12, ItemData.length));
+                        path += (!path.isEmpty() ? "\\" : "")+filename;
+                        isDirectory = true;
+                    }
+                    else if (ArrayUtils.startsWith(prefixOfArchive, ItemData)) {
+                        String filename = StringUtils.fromANSIString(Arrays.copyOfRange(ItemData, 12, ItemData.length));
+                        path += (!path.isEmpty() ? "\\" : "")+filename;
+                        isDirectory = false;
+                    }
+                    else if (ItemData[0] == 0x2f || ItemData[0] == 0x23) {
+                        driveLetter = StringUtils.fromANSIString(Arrays.copyOfRange(ItemData, 1, ItemData.length));
+                    }
+
+                    IDListSize -= ItemIDSize;
                 }
-                else if (ArrayUtils.startsWith(prefixOfArchive, ItemData)) {
-                    String filename = StringUtils.fromANSIString(Arrays.copyOfRange(ItemData, 12, ItemData.length));
-                    path += (!path.isEmpty() ? "\\" : "")+filename;
-                    isDirectory = false;
-                }
-                else if (ItemData[0] == 0x2f || ItemData[0] == 0x23) {
-                    driveLetter = StringUtils.fromANSIString(Arrays.copyOfRange(ItemData, 1, ItemData.length));
-                }
 
-                IDListSize -= ItemIDSize;
+                data.getShort();
             }
 
-            data.getShort();
-        }
+            if ((LinkFlags & HasLinkInfo) != 0) {
+                int oldPosition = data.position();
 
-        if ((LinkFlags & HasLinkInfo) != 0) {
-            int oldPosition = data.position();
+                int LinkInfoSize = data.getInt();
+                int LinkInfoHeaderSize = data.getInt();
+                int LinkInfoFlags = data.getInt();
 
-            int LinkInfoSize = data.getInt();
-            int LinkInfoHeaderSize = data.getInt();
-            int LinkInfoFlags = data.getInt();
+                if (LinkInfoHeaderSize < 0x00000024 && (LinkInfoFlags & CommonNetworkRelativeLinkAndPathSuffix) == 0) {
+                    int VolumeIDOffset = data.getInt();
+                    int LocalBasePathOffset = data.getInt();
+                    int CommonNetworkRelativeLinkOffset = data.getInt();
+                    int CommonPathSuffixOffset = data.getInt();
 
-            if (LinkInfoHeaderSize < 0x00000024 && (LinkInfoFlags & CommonNetworkRelativeLinkAndPathSuffix) == 0) {
-                int VolumeIDOffset = data.getInt();
-                int LocalBasePathOffset = data.getInt();
-                int CommonNetworkRelativeLinkOffset = data.getInt();
-                int CommonPathSuffixOffset = data.getInt();
+                    if ((LinkInfoFlags & VolumeIDAndLocalBasePath) != 0) {
+                        data.position(data.position() + 17);
+                        String LocalBasePath = readNullTerminatedString(data);
+                        if (linkInfo == null) linkInfo = new LinkInfo();
+                        linkInfo.targetPath = LocalBasePath;
+                    }
 
-                if ((LinkInfoFlags & VolumeIDAndLocalBasePath) != 0) {
-                    data.position(data.position() + 17);
-                    String LocalBasePath = readNullTerminatedString(data);
-                    if (linkInfo == null) linkInfo = new LinkInfo();
-                    linkInfo.targetPath = LocalBasePath;
+                    data.get();
                 }
-
-                data.get();
+                else data.position(oldPosition + LinkInfoSize);
             }
-            else data.position(oldPosition + LinkInfoSize);
-        }
 
-        if (driveLetter.matches("[A-Za-z]:\\\\?")) {
-            if (!driveLetter.endsWith("\\")) driveLetter += "\\";
-            if (linkInfo == null) linkInfo = new LinkInfo();
-            linkInfo.targetPath = driveLetter+path;
-            linkInfo.isDirectory = isDirectory;
-            linkInfo.iconIndex = IconIndex != 0 ? Math.abs(IconIndex) + 1 : -1;
-        }
-
-        boolean isUnicode = (LinkFlags & IsUnicode) != 0;
-
-        if ((LinkFlags & HasName) != 0) {
-            String name = readStringData(data, isUnicode);
-        }
-
-        if ((LinkFlags & HasRelativePath) != 0) {
-            String relativePath = readStringData(data, isUnicode);
-        }
-
-        if ((LinkFlags & HasWorkingDir) != 0) {
-            String workingDir = readStringData(data, isUnicode);
-        }
-
-        if ((LinkFlags & HasArguments) != 0) {
-            String arguments = readStringData(data, isUnicode);
-            if (linkInfo != null) linkInfo.arguments = arguments;
-        }
-
-        if ((LinkFlags & HasIconLocation) != 0) {
-            String iconLocation = readStringData(data, isUnicode);
-            if (linkInfo != null) {
-                if (iconLocation != null && iconLocation.equals("shell32.dll")) iconLocation = "C:/windows/system32/shell32.dll";
-                linkInfo.iconLocation = iconLocation;
+            if (driveLetter.matches("[A-Za-z]:\\\\?")) {
+                if (!driveLetter.endsWith("\\")) driveLetter += "\\";
+                if (linkInfo == null) linkInfo = new LinkInfo();
+                linkInfo.targetPath = driveLetter+path;
+                linkInfo.isDirectory = isDirectory;
+                linkInfo.iconIndex = IconIndex != 0 ? Math.abs(IconIndex) + 1 : -1;
             }
-        }
 
-        return linkInfo;
+            boolean isUnicode = (LinkFlags & IsUnicode) != 0;
+
+            if ((LinkFlags & HasName) != 0) {
+                String name = readStringData(data, isUnicode);
+            }
+
+            if ((LinkFlags & HasRelativePath) != 0) {
+                String relativePath = readStringData(data, isUnicode);
+            }
+
+            if ((LinkFlags & HasWorkingDir) != 0) {
+                String workingDir = readStringData(data, isUnicode);
+            }
+
+            if ((LinkFlags & HasArguments) != 0) {
+                String arguments = readStringData(data, isUnicode);
+                if (linkInfo != null) linkInfo.arguments = arguments;
+            }
+
+            if ((LinkFlags & HasIconLocation) != 0) {
+                String iconLocation = readStringData(data, isUnicode);
+                if (linkInfo != null) {
+                    if (iconLocation != null && iconLocation.equals("shell32.dll")) iconLocation = "C:/windows/system32/shell32.dll";
+                    linkInfo.iconLocation = iconLocation;
+                }
+            }
+
+            return linkInfo;
+        } catch (BufferUnderflowException | IndexOutOfBoundsException e) {
+            // Invalid .lnk file - truncated or malformed data; do not crash.
+            return null;
+        } catch (RuntimeException e) {
+            // Defensive catch-all for any other parsing failure on corrupt .lnk files.
+            return null;
+        }
     }
 }

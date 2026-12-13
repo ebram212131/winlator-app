@@ -2,6 +2,9 @@ package com.winlator.accessibility;
 
 import android.content.Context;
 import android.util.Log;
+import android.view.View;
+import android.view.accessibility.AccessibilityManager;
+import android.accessibilityservice.AccessibilityServiceInfo;
 
 import com.github.ethindp.prism.AndroidTextToSpeechBackend;
 import com.github.ethindp.prism.BackendError;
@@ -11,6 +14,7 @@ import com.snapchat.djinni.Outcome;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 
 /**
  * PrismSpeechSink — host-side speech output for the accessibility
@@ -18,12 +22,20 @@ import java.nio.charset.StandardCharsets;
  * (com.github.ethindp.prism.*) shipped in the prism-release.aar
  * from https://github.com/ethindp/prism/releases.
  *
- * No custom bindings are written here. We instantiate the official
- * {@link AndroidTextToSpeechBackend} (an Android TextToSpeech-backed
- * implementation of {@code TextToSpeechBackend}) and call its
- * {@code speak(ByteBuffer, boolean)} method directly.
+ * <p><b>Auto backend selection (mirrors Prism's "pick the best backend
+ * available on the system: the user's screen reader if one is running,
+ * or a speech engine otherwise" design — see the PRISM README):</b>
+ * <ul>
+ *   <li>If TalkBack (or any spoken-feedback accessibility service) is
+ *       running AND a View is available, the utterance is routed through
+ *       {@link View#announceForAccessibility(CharSequence)}. TalkBack then
+ *       speaks it, exactly as it would for any other accessibility
+ *       announcement — no double-speech, no TTS-on-top-of-screen-reader.</li>
+ *   <li>Otherwise, the utterance is spoken via Prism's official
+ *       {@link AndroidTextToSpeechBackend} (plain Android TTS).</li>
+ * </ul>
  *
- * Every call passes {@code interrupt=true} so that new utterances
+ * <p>Every TTS call passes {@code interrupt=true} so that new utterances
  * interrupt any in-progress speech — mirroring how speech-dispatcher
  * handles "important" priority messages, so the user is not bombarded
  * with stale queued speech (a common complaint with speech-dispatcher
@@ -33,13 +45,55 @@ public final class PrismSpeechSink implements AccessibilitySupervisor.SpeechSink
     public static final String TAG = "PrismSpeechSink";
 
     private final Context context;
+    /**
+     * Optional View used to route announcements to TalkBack via
+     * {@link View#announceForAccessibility(CharSequence)}. May be null,
+     * in which case only the Prism TTS backend is used.
+     */
+    private final View announcementView;
     private AndroidTextToSpeechBackend backend;
     private volatile boolean initialized = false;
     private final Object initLock = new Object();
 
+    /** Backward-compatible constructor (no View — TalkBack auto-routing disabled). */
     public PrismSpeechSink(Context context) {
+        this(context, null);
+    }
+
+    /**
+     * Construct with a View whose window will receive
+     * {@code announceForAccessibility} calls when TalkBack is active.
+     * Pass the activity's decor view (or any attached view) so TalkBack
+     * speaks the announcement through the active accessibility layer
+     * instead of through a parallel TTS engine.
+     */
+    public PrismSpeechSink(Context context, View announcementView) {
         this.context = context.getApplicationContext();
+        this.announcementView = announcementView;
         ensureInitialized();
+    }
+
+    /**
+     * Returns true if a spoken-feedback screen reader (e.g. TalkBack) is
+     * currently enabled and running. We check both
+     * {@link AccessibilityManager#isEnabled()} (any a11y service) and
+     * either {@link AccessibilityManager#isTouchExplorationEnabled()}
+     * (strong signal that TalkBack is the active explorer) or the
+     * presence of at least one service with FEEDBACK_SPOKEN in the
+     * enabled-services list.
+     */
+    private boolean isScreenReaderActive() {
+        try {
+            AccessibilityManager am = (AccessibilityManager) context.getSystemService(Context.ACCESSIBILITY_SERVICE);
+            if (am == null || !am.isEnabled()) return false;
+            if (am.isTouchExplorationEnabled()) return true;
+            List<AccessibilityServiceInfo> services =
+                am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_SPOKEN);
+            return services != null && !services.isEmpty();
+        } catch (Throwable t) {
+            Log.w(TAG, "isScreenReaderActive() check failed", t);
+            return false;
+        }
     }
 
     private void ensureInitialized() {
@@ -74,6 +128,29 @@ public final class PrismSpeechSink implements AccessibilitySupervisor.SpeechSink
     @Override
     public void speak(String text) {
         if (text == null || text.isEmpty()) return;
+
+        // AUTO backend: if a screen reader (TalkBack) is running and we
+        // have an attached View, route the announcement through Android's
+        // accessibility layer so TalkBack speaks it. This is the "use
+        // TalkBack if TalkBack is on" half of the auto-selection policy.
+        // No parallel TTS — TalkBack owns the speech output.
+        if (announcementView != null && isScreenReaderActive()) {
+            try {
+                announcementView.announceForAccessibility(text);
+                return;
+            } catch (Throwable t) {
+                Log.w(TAG, "announceForAccessibility failed, falling back to Prism TTS", t);
+                // fall through to the TTS path
+            }
+        }
+
+        // Otherwise (no screen reader, or no View, or announce failed):
+        // speak via Prism's AndroidTextToSpeechBackend — the "Android TTS"
+        // half of the auto-selection policy.
+        speakViaPrism(text);
+    }
+
+    private void speakViaPrism(String text) {
         ensureInitialized();
         if (backend == null) {
             Log.d(TAG, "speak() skipped (no backend): " + text);

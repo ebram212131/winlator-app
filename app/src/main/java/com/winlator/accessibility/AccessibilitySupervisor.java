@@ -121,6 +121,20 @@ public final class AccessibilitySupervisor {
         acceptThread.setDaemon(true);
         acceptThread.start();
         Log.i(TAG, "Supervisor started on Unix socket " + currentSocketPath);
+
+        // Give the user immediate audible feedback that accessibility is
+        // enabled, even before any guest-side orca-wine-bridge agent has
+        // had a chance to connect. This fixes the "I ticked the toggle but
+        // nothing happened" UX: the user now hears confirmation the moment
+        // the container starts. The speech goes through PrismSpeechSink,
+        // which auto-routes to TalkBack if TalkBack is running, else to
+        // Android TTS. Posted on the supervisor's start() thread, which is
+        // the UI thread when called from XServerDisplayActivity.setupXEnvironment().
+        try {
+            speak("Accessibility enabled.");
+        } catch (Throwable t) {
+            Log.w(TAG, "Welcome speak failed", t);
+        }
     }
 
     /** Backward-compatible start() — only call after {@link #start(String)}. */

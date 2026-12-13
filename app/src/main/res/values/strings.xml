@@ -242,6 +242,7 @@
     <string name="startup_selection">Startup Selection</string>
     <string name="enable_accessibility">Enable Accessibility</string>
     <string name="enable_accessibility_desc">Run the Wine accessibility agent (orca-wine-bridge) inside the container so screen readers can read Wine apps.</string>
+    <string name="accessibility_enabled_toast">Accessibility enabled</string>
     <string name="search_files">Search files</string>
     <string name="search_hint">Type to filter…</string>
     <string name="wine_debug_channel">Wine Debug Channel</string>
