@@ -166,6 +166,10 @@ public class ContainerDetailFragment extends Fragment {
         final Spinner sBox64Preset = view.findViewById(R.id.SBox64Preset);
         Box64PresetManager.loadSpinner(sBox64Preset, isEditMode() ? container.getBox64Preset() : preferences.getString("box64_preset", Box64Preset.DEFAULT));
 
+        // Accessibility switch (orca-wine-bridge agent in the Wine container)
+        final androidx.appcompat.widget.SwitchCompat swAccessibility = view.findViewById(R.id.SWAccessibility);
+        swAccessibility.setChecked(isEditMode() ? container.getAccessibilityEnabled() : false);
+
         final CPUListView cpuListView = view.findViewById(R.id.CPUListView);
         final CPUListView cpuListViewWoW64 = view.findViewById(R.id.CPUListViewWoW64);
 
@@ -218,6 +222,7 @@ public class ContainerDetailFragment extends Fragment {
                     container.setHUDMode(hudMode);
                     container.setStartupSelection(startupSelection);
                     container.setBox64Preset(box64Preset);
+                    container.setAccessibilityEnabled(swAccessibility.isChecked());
                     container.setDesktopTheme(desktopTheme);
                     container.saveData();
 
@@ -247,6 +252,7 @@ public class ContainerDetailFragment extends Fragment {
                     data.put("startupSelection", startupSelection);
                     data.put("box64Preset", box64Preset);
                     data.put("desktopTheme", desktopTheme);
+                    data.put("accessibilityEnabled", swAccessibility.isChecked());
 
                     if (wineInfos.size() > 1) {
                         data.put("wineVersion", wineInfos.get(sWineVersion.getSelectedItemPosition()).identifier());

@@ -47,6 +47,7 @@ public class Container {
     private String cpuListWoW64;
     private String desktopTheme = WineThemeManager.DEFAULT_DESKTOP_THEME;
     private String box64Preset = Box64Preset.DEFAULT;
+    private boolean accessibilityEnabled = false;
     private File rootDir;
     private JSONObject extraData;
 
@@ -191,6 +192,15 @@ public class Container {
         this.box64Preset = box64Preset;
     }
 
+    /** Whether the Wine accessibility agent (orca-wine-bridge) is enabled. */
+    public boolean getAccessibilityEnabled() {
+        return accessibilityEnabled;
+    }
+
+    public void setAccessibilityEnabled(boolean enabled) {
+        this.accessibilityEnabled = enabled;
+    }
+
     public File getRootDir() {
         return rootDir;
     }
@@ -303,6 +313,7 @@ public class Container {
             data.put("startupSelection", startupSelection);
             data.put("box64Preset", box64Preset);
             data.put("desktopTheme", desktopTheme);
+            data.put("accessibilityEnabled", accessibilityEnabled);
             data.put("extraData", extraData);
 
             if (!WineInfo.isMainWineVersion(wineVersion)) data.put("wineVersion", wineVersion);
@@ -384,6 +395,9 @@ public class Container {
                     break;
                 case "desktopTheme" :
                     setDesktopTheme(data.getString(key));
+                    break;
+                case "accessibilityEnabled" :
+                    setAccessibilityEnabled(data.optBoolean(key, false));
                     break;
             }
         }
