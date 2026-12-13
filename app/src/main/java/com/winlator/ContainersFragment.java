@@ -147,10 +147,10 @@ public class ContainersFragment extends Fragment {
             listItemMenu.setOnMenuItemClickListener((menuItem) -> {
                 switch (menuItem.getItemId()) {
                     case R.id.menu_item_file_manager:
-                        activity.showFragment(new ContainerFileManagerFragment(container.id));
+                        activity.showFragment(ContainerFileManagerFragment.newInstance(container.id));
                         break;
                     case R.id.menu_item_edit:
-                        activity.showFragment(new ContainerDetailFragment(container.id));
+                        activity.showFragment(ContainerDetailFragment.newInstance(container.id));
                         break;
                     case R.id.menu_item_duplicate:
                         ContentDialog.confirm(getContext(), R.string.do_you_want_to_duplicate_this_container, () -> {

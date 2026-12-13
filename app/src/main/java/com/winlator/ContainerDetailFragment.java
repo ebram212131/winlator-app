@@ -72,24 +72,45 @@ import java.util.Arrays;
 import java.util.List;
 
 public class ContainerDetailFragment extends Fragment {
+    private static final String ARG_CONTAINER_ID = "container_id";
+
     private ContainerManager manager;
-    private final int containerId;
+    private int containerId;
     private Container container;
     private PreloaderDialog preloaderDialog;
     private Callback<String> openDirectoryCallback;
 
+    // Public no-arg constructor REQUIRED by the Fragment framework so it
+    // can re-instantiate this fragment from saved instance state after
+    // process death. Without this, Class.getConstructor() (no args)
+    // throws NoSuchMethodException and MainActivity fails to start with
+    // Fragment$InstantiationException (same bug class as
+    // ContainerFileManagerFragment on v11.6-a11y). Initialization data
+    // goes through setArguments() via newInstance() below.
     public ContainerDetailFragment() {
-        this(0);
     }
 
-    public ContainerDetailFragment(int containerId) {
-        this.containerId = containerId;
+    public static ContainerDetailFragment newInstance(int containerId) {
+        ContainerDetailFragment fragment = new ContainerDetailFragment();
+        Bundle args = new Bundle();
+        args.putInt(ARG_CONTAINER_ID, containerId);
+        fragment.setArguments(args);
+        return fragment;
     }
 
     @Override
     public void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setHasOptionsMenu(false);
+
+        // Read initialization data from arguments (set by newInstance()).
+        // Works on first creation AND on restore after process death,
+        // because the arguments Bundle is preserved by the Fragment framework.
+        Bundle args = getArguments();
+        if (args != null) {
+            containerId = args.getInt(ARG_CONTAINER_ID, containerId);
+        }
+
         preloaderDialog = new PreloaderDialog(getActivity());
     }
 

@@ -43,22 +43,50 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 
 public class ContainerFileManagerFragment extends BaseFileManagerFragment<FileInfo> {
-    private final int containerId;
+    private static final String ARG_CONTAINER_ID = "container_id";
+    private static final String ARG_START_PATH = "start_path";
+
+    private int containerId;
     private String startPath;
     private Container container;
 
-    public ContainerFileManagerFragment(int containerId) {
-        this(containerId, null);
+    // Public no-arg constructor REQUIRED by the Fragment framework so it
+    // can re-instantiate this fragment from saved instance state after
+    // process death. Without this, Class.getConstructor() (no args)
+    // throws NoSuchMethodException and MainActivity fails to start with
+    // Fragment$InstantiationException — see crash log on v11.6-a11y.
+    // All initialization data must go through setArguments() via the
+    // newInstance() factory methods below, which the framework preserves
+    // across config changes and process restarts.
+    public ContainerFileManagerFragment() {
     }
 
-    public ContainerFileManagerFragment(int containerId, String startPath) {
-        this.containerId = containerId;
-        this.startPath = startPath;
+    public static ContainerFileManagerFragment newInstance(int containerId) {
+        return newInstance(containerId, null);
+    }
+
+    public static ContainerFileManagerFragment newInstance(int containerId, String startPath) {
+        ContainerFileManagerFragment fragment = new ContainerFileManagerFragment();
+        Bundle args = new Bundle();
+        args.putInt(ARG_CONTAINER_ID, containerId);
+        if (startPath != null) args.putString(ARG_START_PATH, startPath);
+        fragment.setArguments(args);
+        return fragment;
     }
 
     @Override
     public void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        // Read initialization data from arguments (set by newInstance()).
+        // This works both on first creation AND on restore after process
+        // death, because the arguments Bundle is preserved across config
+        // changes and process restarts by the Fragment framework.
+        Bundle args = getArguments();
+        if (args != null) {
+            if (containerId == 0) containerId = args.getInt(ARG_CONTAINER_ID, 0);
+            if (startPath == null) startPath = args.getString(ARG_START_PATH, null);
+        }
 
         container = manager.getContainerById(containerId);
         viewStyle = ViewStyle.valueOf(preferences.getString("container_file_manager_view_style", "GRID"));

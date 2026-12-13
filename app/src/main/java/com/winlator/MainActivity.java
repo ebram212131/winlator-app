@@ -86,7 +86,7 @@ public class MainActivity extends AppCompatActivity implements NavigationView.On
             int containerId = intent.getIntExtra("container_id", 0);
             String startPath = intent.getStringExtra("start_path");
             if (containerId > 0 && startPath != null) {
-                showFragment(new ContainerFileManagerFragment(containerId, startPath));
+                showFragment(ContainerFileManagerFragment.newInstance(containerId, startPath));
             }
         }
     }
@@ -197,7 +197,7 @@ public class MainActivity extends AppCompatActivity implements NavigationView.On
                 showFragment(new ContainersFragment());
                 break;
             case R.id.menu_item_input_controls:
-                showFragment(new InputControlsFragment(selectedProfileId));
+                showFragment(InputControlsFragment.newInstance(selectedProfileId));
                 break;
             case R.id.menu_item_settings:
                 showFragment(new SettingsFragment());

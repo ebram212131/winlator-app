@@ -106,7 +106,7 @@ public class ShortcutsFragment extends BaseFileManagerFragment<Shortcut> {
 
         MainActivity activity = (MainActivity)getActivity();
         String startPath = FileUtils.getDirname(WineUtils.dosToUnixPath(linkInfo.targetPath, shortcut.container));
-        activity.showFragment(new ContainerFileManagerFragment(shortcut.container.id, startPath));
+        activity.showFragment(ContainerFileManagerFragment.newInstance(shortcut.container.id, startPath));
     }
 
     @Override

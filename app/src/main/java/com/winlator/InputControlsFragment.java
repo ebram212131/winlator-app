@@ -49,20 +49,44 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 public class InputControlsFragment extends Fragment {
     private static final String INPUT_CONTROLS_URL = "https://raw.githubusercontent.com/brunodev85/winlator/main/input_controls/%s";
+    private static final String ARG_SELECTED_PROFILE_ID = "selected_profile_id";
+
     private InputControlsManager manager;
     private ControlsProfile currentProfile;
     private Runnable updateLayout;
     private Callback<ControlsProfile> importProfileCallback;
-    private final int selectedProfileId;
+    private int selectedProfileId;
 
-    public InputControlsFragment(int selectedProfileId) {
-        this.selectedProfileId = selectedProfileId;
+    // Public no-arg constructor REQUIRED by the Fragment framework so it
+    // can re-instantiate this fragment from saved instance state after
+    // process death. Without this, Class.getConstructor() (no args)
+    // throws NoSuchMethodException and MainActivity fails to start with
+    // Fragment$InstantiationException (same bug class as
+    // ContainerFileManagerFragment on v11.6-a11y).
+    public InputControlsFragment() {
+    }
+
+    public static InputControlsFragment newInstance(int selectedProfileId) {
+        InputControlsFragment fragment = new InputControlsFragment();
+        Bundle args = new Bundle();
+        args.putInt(ARG_SELECTED_PROFILE_ID, selectedProfileId);
+        fragment.setArguments(args);
+        return fragment;
     }
 
     @Override
     public void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setHasOptionsMenu(false);
+
+        // Read initialization data from arguments (set by newInstance()).
+        // Works on first creation AND on restore after process death,
+        // because the arguments Bundle is preserved by the Fragment framework.
+        Bundle args = getArguments();
+        if (args != null) {
+            selectedProfileId = args.getInt(ARG_SELECTED_PROFILE_ID, selectedProfileId);
+        }
+
         manager = new InputControlsManager(getContext());
     }
 
