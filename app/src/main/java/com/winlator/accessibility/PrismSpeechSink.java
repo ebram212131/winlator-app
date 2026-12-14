@@ -85,13 +85,21 @@ public final class PrismSpeechSink implements AccessibilitySupervisor.SpeechSink
     private boolean isScreenReaderActive() {
         try {
             AccessibilityManager am = (AccessibilityManager) context.getSystemService(Context.ACCESSIBILITY_SERVICE);
-            if (am == null || !am.isEnabled()) return false;
-            if (am.isTouchExplorationEnabled()) return true;
+            if (am == null || !am.isEnabled()) {
+                A11yLogger.log(TAG, "isScreenReaderActive: am=null or not enabled -> false");
+                return false;
+            }
+            if (am.isTouchExplorationEnabled()) {
+                A11yLogger.log(TAG, "isScreenReaderActive: touchExploration=true -> TalkBack is ON");
+                return true;
+            }
             List<AccessibilityServiceInfo> services =
                 am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_SPOKEN);
-            return services != null && !services.isEmpty();
+            boolean hasSpoken = services != null && !services.isEmpty();
+            A11yLogger.log(TAG, "isScreenReaderActive: spokenServices=" + (services != null ? services.size() : 0) + " -> " + hasSpoken);
+            return hasSpoken;
         } catch (Throwable t) {
-            Log.w(TAG, "isScreenReaderActive() check failed", t);
+            A11yLogger.error(TAG, "isScreenReaderActive check failed", t);
             return false;
         }
     }
@@ -100,12 +108,12 @@ public final class PrismSpeechSink implements AccessibilitySupervisor.SpeechSink
         if (initialized) return;
         synchronized (initLock) {
             if (initialized) return;
+            A11yLogger.log(TAG, "ensureInitialized: starting Prism backend init");
             try {
-                // PrismContext is auto-initialized by PrismInitProvider
-                // (declared in the AAR manifest). Guard anyway.
                 try {
                     PrismContext.get();
                 } catch (IllegalStateException ise) {
+                    A11yLogger.log(TAG, "ensureInitialized: PrismContext not set, setting now");
                     PrismContext.set(context);
                 }
                 AndroidTextToSpeechBackend b = new AndroidTextToSpeechBackend();
@@ -113,14 +121,14 @@ public final class PrismSpeechSink implements AccessibilitySupervisor.SpeechSink
                 if (result != null && result.errorOrNull() == null) {
                     backend = b;
                     initialized = true;
-                    Log.i(TAG, "Prism AndroidTextToSpeechBackend initialized");
+                    A11yLogger.log(TAG, "ensureInitialized: Prism AndroidTextToSpeechBackend initialized OK");
                 } else {
                     BackendError err = result != null ? result.errorOrNull() : null;
-                    Log.w(TAG, "Prism initialize() failed: " + err);
+                    A11yLogger.warn(TAG, "ensureInitialized: Prism initialize() failed: " + err);
                     try { b.close(); } catch (Throwable ignored) {}
                 }
             } catch (Throwable t) {
-                Log.w(TAG, "Prism unavailable on this device", t);
+                A11yLogger.error(TAG, "ensureInitialized: Prism unavailable on this device", t);
             }
         }
     }
@@ -128,36 +136,29 @@ public final class PrismSpeechSink implements AccessibilitySupervisor.SpeechSink
     @Override
     public void speak(String text) {
         if (text == null || text.isEmpty()) return;
-
-        // AUTO backend: if a screen reader (TalkBack) is running and we
-        // have an attached View, route the announcement through Android's
-        // accessibility layer so TalkBack speaks it. This is the "use
-        // TalkBack if TalkBack is on" half of the auto-selection policy.
-        // No parallel TTS — TalkBack owns the speech output.
-        //
+        boolean screenReader = isScreenReaderActive();
+        A11yLogger.log(TAG, "speak: \"" + text + "\" screenReader=" + screenReader + " view=" + (announcementView != null ? "yes" : "no"));
+        // If a screen reader (TalkBack) is running and we have an attached
+        // View, route the announcement through Android's accessibility layer.
         // View.announceForAccessibility MUST be called on the UI thread.
-        // speak() may be called from the accessibility supervisor's accept
-        // thread, so we post to the View's UI thread via view.post().
-        if (announcementView != null && isScreenReaderActive()) {
+        if (announcementView != null && screenReader) {
             try {
                 announcementView.post(() -> {
                     try {
+                        A11yLogger.log(TAG, "speak: calling announceForAccessibility on UI thread");
                         announcementView.announceForAccessibility(text);
                     } catch (Throwable t) {
-                        Log.w(TAG, "announceForAccessibility failed, falling back to Prism TTS", t);
+                        A11yLogger.error(TAG, "announceForAccessibility failed, falling back to Prism TTS", t);
                         speakViaPrism(text);
                     }
                 });
                 return;
             } catch (Throwable t) {
-                Log.w(TAG, "post announceForAccessibility failed, falling back to Prism TTS", t);
-                // fall through to the TTS path
+                A11yLogger.error(TAG, "post announceForAccessibility failed, falling back to Prism TTS", t);
             }
         }
-
-        // Otherwise (no screen reader, or no View, or announce failed):
-        // speak via Prism's AndroidTextToSpeechBackend — the "Android TTS"
-        // half of the auto-selection policy.
+        // Otherwise speak via Prism's AndroidTextToSpeechBackend.
+        A11yLogger.log(TAG, "speak: using Prism AndroidTextToSpeechBackend");
         speakViaPrism(text);
     }
 

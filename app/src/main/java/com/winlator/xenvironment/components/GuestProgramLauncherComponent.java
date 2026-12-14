@@ -9,6 +9,7 @@ import androidx.preference.PreferenceManager;
 import com.winlator.box64.Box64Preset;
 import com.winlator.box64.Box64PresetManager;
 import com.winlator.accessibility.AccessibilitySupervisor;
+import com.winlator.accessibility.A11yLogger;
 import com.winlator.core.Callback;
 import com.winlator.core.DefaultVersion;
 import com.winlator.core.EnvVars;
@@ -107,26 +108,28 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
     private void launchA11ySupervisor(File rootDir, String socketPath, EnvVars envVars) {
         try {
             RootFS rootFS = environment.getRootFS();
-            // Write a wrapper script that runs `box64 wine "$@"` — wine-a11y-sock
-            // uses execvp(g_wine_bin, [agent_exe, "--stdio"]), and since execvp
-            // doesn't do shell expansion, we need a script to prepend box64+wine.
+            A11yLogger.log("A11yLaunch", "launchA11ySupervisor START. rootDir=" + rootDir + " socket=" + socketPath);
             String box64Path = rootDir + "/usr/local/bin/box64";
             String wineBinPath = rootDir + rootFS.getWinePath() + "/bin/wine";
             File runnerScript = new File(rootDir, "/usr/local/bin/wine-a11y-runner.sh");
             String script = "#!/system/bin/sh\nexec \"" + box64Path + "\" \"" + wineBinPath + "\" \"$@\"\n";
             FileUtils.writeString(runnerScript, script);
             runnerScript.setExecutable(true);
-
-            // Build the wine-a11y-sock command.
+            A11yLogger.log("A11yLaunch", "runner script: " + script.trim());
+            A11yLogger.log("A11yLaunch", "box64 exists=" + new File(box64Path).exists() + " wine exists=" + new File(wineBinPath).exists());
             String sockBin = rootDir + "/usr/local/bin/wine-a11y-sock";
             String agentExe = rootDir + "/usr/local/bin/wine-a11y-bridge.exe";
             String agent32Exe = rootDir + "/usr/local/bin/wine-a11y-bridge32.exe";
             String logPath = rootDir + "/a11y-supervisor.log";
-
-            // Use ProcessBuilder directly (not ProcessHelper.exec) so we can
-            // redirect stdout+stderr to a log file. ProcessHelper.exec() sends
-            // everything to /dev/null when no debug callbacks are registered,
-            // which hides all errors from wine-a11y-sock and the agents.
+            A11yLogger.log("A11yLaunch", "sockBin exists=" + new File(sockBin).exists());
+            A11yLogger.log("A11yLaunch", "agent64 exists=" + new File(agentExe).exists());
+            A11yLogger.log("A11yLaunch", "agent32 exists=" + new File(agent32Exe).exists());
+            // Log all env vars being passed
+            StringBuilder envLog = new StringBuilder();
+            for (String name : envVars) {
+                envLog.append("  ").append(name).append("=").append(envVars.get(name)).append("\n");
+            }
+            A11yLogger.log("A11yLaunch", "envVars:\n" + envLog);
             java.util.List<String> cmd = new java.util.ArrayList<>();
             cmd.add(sockBin);
             cmd.add("--connect"); cmd.add(socketPath);
@@ -134,30 +137,42 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
             cmd.add("--agent"); cmd.add(agentExe);
             cmd.add("--agent32"); cmd.add(agent32Exe);
             cmd.add("--log"); cmd.add(logPath);
-
+            A11yLogger.log("A11yLaunch", "command: " + String.join(" ", cmd));
             ProcessBuilder pb = new ProcessBuilder(cmd).directory(rootDir);
             pb.redirectOutput(new File(logPath));
             pb.redirectErrorStream(true);
-            // Pass ALL env vars from execGuestProgram (WINEPREFIX, DISPLAY,
-            // LD_LIBRARY_PATH, BOX64_LD_LIBRARY_PATH, PATH, HOME, TMPDIR,
-            // WINEESYNC, ANDROID_SYSVSHM_SERVER, etc.) — the Wine process
-            // spawned by wine-a11y-sock needs every one of these.
             Map<String, String> pbEnv = pb.environment();
             for (String name : envVars) pbEnv.put(name, envVars.get(name));
-
             java.lang.Process process = pb.start();
             java.lang.reflect.Field pidField = process.getClass().getDeclaredField("pid");
             pidField.setAccessible(true);
             a11ySockPid = pidField.getInt(process);
             pidField.setAccessible(false);
-            // Don't waitFor — let it run in the background.
             if (a11ySockPid > 0) {
-                android.util.Log.i("GuestProgramLauncher", "wine-a11y-sock launched pid=" + a11ySockPid + " log=" + logPath);
+                A11yLogger.log("A11yLaunch", "wine-a11y-sock launched OK pid=" + a11ySockPid + " log=" + logPath);
             } else {
-                android.util.Log.w("GuestProgramLauncher", "wine-a11y-sock launch failed");
+                A11yLogger.warn("A11yLaunch", "wine-a11y-sock launch FAILED pid=" + a11ySockPid);
             }
+            // Wait for exit in a separate thread and log the result + log tail
+            final int fpid = a11ySockPid;
+            new Thread(() -> {
+                try {
+                    int exitCode = process.waitFor();
+                    A11yLogger.log("A11yLaunch", "wine-a11y-sock EXITED pid=" + fpid + " exitCode=" + exitCode);
+                    File lf = new File(logPath);
+                    if (lf.exists()) {
+                        byte[] buf = new byte[(int) Math.min(lf.length(), 2000)];
+                        try (java.io.FileInputStream fis = new java.io.FileInputStream(lf)) {
+                            fis.read(buf);
+                            A11yLogger.log("A11yLaunch", "supervisor log tail:\n" + new String(buf));
+                        }
+                    }
+                } catch (Throwable t) {
+                    A11yLogger.error("A11yLaunch", "waitFor failed", t);
+                }
+            }, "a11y-sock-wait").start();
         } catch (Throwable t) {
-            android.util.Log.e("GuestProgramLauncher", "launchA11ySupervisor failed", t);
+            A11yLogger.error("A11yLaunch", "launchA11ySupervisor FAILED", t);
         }
     }
 

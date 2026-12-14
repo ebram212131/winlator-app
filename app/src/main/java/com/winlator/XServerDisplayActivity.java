@@ -30,6 +30,7 @@ import androidx.preference.PreferenceManager;
 import com.google.android.material.navigation.NavigationView;
 import com.winlator.alsaserver.ALSAClient;
 import com.winlator.accessibility.AccessibilitySupervisor;
+import com.winlator.accessibility.A11yLogger;
 import com.winlator.accessibility.PrismSpeechSink;
 import com.winlator.container.AudioDrivers;
 import com.winlator.container.Container;
@@ -144,6 +145,8 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
     public void onCreate(Bundle savedInstanceState) {
         AppUtils.setActivityTheme(this);
         super.onCreate(savedInstanceState);
+        A11yLogger.init(this);  // Initialize accessibility logger early
+        A11yLogger.log("XServerDisplay", "onCreate START");
         AppUtils.hideSystemUI(this);
         AppUtils.keepScreenOn(this);
         setContentView(R.layout.xserver_display_activity);
@@ -580,18 +583,22 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
         // agent connects to the socket path given by WINE_A11Y_SOCKET_PATH
         // and reports a11y events (mirrors AT-SPI on GNU/Linux).
         if (container != null && container.getAccessibilityEnabled()) {
-            // PrismSpeechSink uses View.announceForAccessibility (needs the
-            // UI thread) and PrismContext.set (starts TtsKeepAlive), so the
-            // sink + supervisor startup must run on the UI thread.
-            // setupXEnvironment() itself runs on a background executor, so
-            // we post to the UI thread.
+            A11yLogger.log("XServerDisplay", "Accessibility ENABLED. rootPath=" + rootPath);
             final String frootPath = rootPath;
             runOnUiThread(() -> {
-                AccessibilitySupervisor supervisor = AccessibilitySupervisor.getInstance();
-                View decorView = getWindow().getDecorView();
-                supervisor.setSpeechSink(new PrismSpeechSink(this, decorView));
-                supervisor.start(frootPath);
+                try {
+                    A11yLogger.log("XServerDisplay", "UI thread: creating PrismSpeechSink + starting supervisor");
+                    AccessibilitySupervisor supervisor = AccessibilitySupervisor.getInstance();
+                    View decorView = getWindow().getDecorView();
+                    supervisor.setSpeechSink(new PrismSpeechSink(this, decorView));
+                    supervisor.start(frootPath);
+                    A11yLogger.log("XServerDisplay", "supervisor started, socket=" + supervisor.getSocketPath());
+                } catch (Throwable t) {
+                    A11yLogger.error("XServerDisplay", "supervisor startup failed", t);
+                }
             });
+        } else {
+            A11yLogger.log("XServerDisplay", "Accessibility NOT enabled.");
         }
 
         winHandler.start();

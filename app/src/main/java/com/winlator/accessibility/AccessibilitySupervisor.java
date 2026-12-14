@@ -107,20 +107,27 @@ public final class AccessibilitySupervisor {
      */
     public void start(String containerRootPath) {
         if (running.getAndSet(true)) {
-            Log.i(TAG, "Supervisor already running on " + currentSocketPath);
+            A11yLogger.log(TAG, "Supervisor already running on " + currentSocketPath);
             return;
         }
         currentSocketPath = socketPath(containerRootPath);
+        A11yLogger.log(TAG, "start: binding socket at " + currentSocketPath);
         // Clean up any stale socket file from a previous run.
         File sockFile = new File(currentSocketPath);
-        if (sockFile.exists()) FileUtils.delete(sockFile);
+        if (sockFile.exists()) {
+            A11yLogger.log(TAG, "start: removing stale socket file");
+            FileUtils.delete(sockFile);
+        }
         File parent = sockFile.getParentFile();
-        if (parent != null && !parent.exists()) parent.mkdirs();
+        if (parent != null && !parent.exists()) {
+            A11yLogger.log(TAG, "start: creating parent dir " + parent.getAbsolutePath());
+            parent.mkdirs();
+        }
 
         acceptThread = new Thread(() -> acceptLoop(currentSocketPath), "a11y-supervisor");
         acceptThread.setDaemon(true);
         acceptThread.start();
-        Log.i(TAG, "Supervisor started on Unix socket " + currentSocketPath);
+        A11yLogger.log(TAG, "Supervisor started on Unix socket " + currentSocketPath);
         // The welcome speak is deferred to when wine-a11y-sock connects
         // (handleClient) — that is the real signal that the agent is up.
         // Speaking here would run on whatever thread start() was called
@@ -205,39 +212,34 @@ public final class AccessibilitySupervisor {
 
     private void acceptLoop(String path) {
         try {
-            // Abstract namespace is avoided: we use a filesystem path so
-            // the same path works inside the proot-bound guest namespace.
             serverSocket = new LocalServerSocket(path);
+            A11yLogger.log(TAG, "acceptLoop: LocalServerSocket bound OK at " + path);
         } catch (IOException e) {
-            Log.e(TAG, "Cannot bind Unix socket at " + path, e);
+            A11yLogger.error(TAG, "acceptLoop: Cannot bind Unix socket at " + path, e);
             running.set(false);
             return;
         }
 
+        A11yLogger.log(TAG, "acceptLoop: waiting for wine-a11y-sock to connect...");
         while (running.get()) {
             try {
                 LocalSocket client = serverSocket.accept();
                 clients.add(client);
-                Log.i(TAG, "Bridge connected: " + client.getFileDescriptor());
+                A11yLogger.log(TAG, "acceptLoop: CLIENT CONNECTED fd=" + client.getFileDescriptor());
                 handleClient(client);
             } catch (IOException e) {
-                if (running.get()) Log.w(TAG, "accept() failed: " + e.getMessage());
+                if (running.get()) A11yLogger.warn(TAG, "acceptLoop: accept() failed: " + e.getMessage());
             }
         }
+        A11yLogger.log(TAG, "acceptLoop: exiting (running=false)");
     }
 
     private void handleClient(LocalSocket client) {
-        Log.i(TAG, "Bridge connected: " + client.getFileDescriptor());
-        // wine-a11y-sock has connected — the accessibility supervisor is
-        // up and the agents are spawning. Speak a welcome so blind users
-        // hear confirmation that accessibility is active. This runs on
-        // the accept thread, not the UI thread, so we post the speak to
-        // the main handler if the speechSink needs it (PrismSpeechSink
-        // uses View.announceForAccessibility which requires the UI thread).
+        A11yLogger.log(TAG, "handleClient: wine-a11y-sock connected! Speaking welcome.");
         try {
             speak("Accessibility bridge connected.");
         } catch (Throwable t) {
-            Log.w(TAG, "Welcome speak failed", t);
+            A11yLogger.error(TAG, "handleClient: welcome speak failed", t);
         }
         Thread reader = new Thread(() -> {
             try (BufferedReader br = new BufferedReader(new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8))) {
@@ -257,16 +259,7 @@ public final class AccessibilitySupervisor {
     }
 
     private void processMessage(String line) {
-        // The wine-a11y-bridge agents send JSON lines like:
-        //   {"type":"event","event":"focus","node":{"name":"OK","role":43,...}}
-        //   {"type":"event","event":"foreground","node":{"name":"Notepad",...}}
-        //   {"type":"event","event":"valueChange","node":{"name":"Volume","value":"50",...}}
-        //   {"id":1,"ok":true,"node":{...}}
-        //
-        // The existing extractJsonField() finds the first occurrence of
-        // "key":"value" or "key":number anywhere in the line, which works
-        // for the nested node fields since the top-level object doesn't
-        // duplicate them.
+        A11yLogger.log(TAG, "processMessage: RAW LINE from agent: " + line);
         String type = extractJsonField(line, "type");
         String event = extractJsonField(line, "event");
         String name  = extractJsonField(line, "name");
@@ -274,12 +267,12 @@ public final class AccessibilitySupervisor {
         String role  = extractJsonField(line, "role");
         String description = extractJsonField(line, "description");
 
-        // Response lines ("type" is absent, "id" is present) are
-        // request/reply pairs from the Orca extension protocol — we don't
-        // use them on Android, so ignore anything without an "event" field.
-        if (event == null) return;
+        if (event == null) {
+            A11yLogger.log(TAG, "processMessage: no 'event' field, skipping (type=" + type + ")");
+            return;
+        }
 
-        Log.d(TAG, "event=" + event + " name=" + name + " role=" + role + " value=" + value);
+        A11yLogger.log(TAG, "processMessage: event=" + event + " name=" + name + " role=" + role + " value=" + value);
 
         switch (event) {
             case "focus":
@@ -321,6 +314,7 @@ public final class AccessibilitySupervisor {
 
     /** Speak text via the speech sink, handling the no-sink case. */
     private void speakText(String text) {
+        A11yLogger.log(TAG, "speakText: \"" + text + "\" sink=" + (speechSink != null ? "yes" : "no"));
         if (speechSink != null) {
             speechSink.speak(text);
         } else {
