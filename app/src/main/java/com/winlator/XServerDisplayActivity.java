@@ -574,16 +574,18 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
             envVars.putAll(overrideEnvVars);
             overrideEnvVars = null;
         }
-        // Bind the accessibility supervisor socket BEFORE launching any
-        // environment components (including wine-a11y-sock). The socket
-        // must be ready before wine-a11y-sock tries to --connect.
-        // AccessibilitySupervisor.start() spawns its own daemon thread for
-        // the accept loop, so it doesn't block the current thread.
+        // v11.16+ — C server, Java client: AccessibilitySupervisor.start()
+        // only records the socket path and starts the event-driven client
+        // connect loop (no fixed timeout). The wine-a11y-sock binary binds
+        // the socket file itself when GuestProgramLauncherComponent launches
+        // it, and the client below simply waits for the file to appear, so
+        // the ordering here is no longer critical (calling start() first is
+        // still fine and keeps Prism init running early).
         if (container != null && container.getAccessibilityEnabled()) {
-            A11yLogger.log("XServerDisplay", "Accessibility ENABLED. Binding socket BEFORE environment components. rootPath=" + rootPath);
+            A11yLogger.log("XServerDisplay", "Accessibility ENABLED. Starting Java client side; the C server (wine-a11y-sock) binds the socket. rootPath=" + rootPath);
             AccessibilitySupervisor supervisor = AccessibilitySupervisor.getInstance();
             supervisor.start(rootPath);
-            A11yLogger.log("XServerDisplay", "supervisor socket bound: " + supervisor.getSocketPath());
+            A11yLogger.log("XServerDisplay", "client connect loop running, socket path: " + supervisor.getSocketPath());
             // Init Prism + set speech sink in a background thread (Prism
             // init takes 10+ seconds; don't block the launch on it).
             final View decorView = getWindow().getDecorView();

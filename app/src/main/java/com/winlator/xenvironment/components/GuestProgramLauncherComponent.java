@@ -99,11 +99,14 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
     /**
      * Launch the wine-a11y-sock supervisor as a background process.
      *
-     * The supervisor connects to the Java AccessibilitySupervisor's Unix
-     * socket (--connect), spawns the Wine agents (--agent/--agent32) via
-     * a wrapper script (--wine), and relays JSON events from agent stdout
-     * to the socket. The Java supervisor reads events and speaks them via
-     * Prism/TalkBack.
+     * v11.16+ — C server, Java client (mirrors Orca / AT-SPI): the C
+     * supervisor (--sock) BINDS the AF_UNIX filesystem socket at
+     * <rootDir>/a11y-supervisor.sock itself and spawns the Wine agents
+     * (--agent/--agent32) over stdio pipes IMMEDIATELY after bind — race-free
+     * by construction, bridge.exe always starts, even before any Java client
+     * exists. The Java AccessibilitySupervisor is the CLIENT: it connects to
+     * that same socket (event-driven retry, no fixed timeout), reads the JSON
+     * events and speaks them via Prism/TalkBack.
      */
     private void launchA11ySupervisor(File rootDir, String socketPath, EnvVars envVars) {
         try {
@@ -139,7 +142,12 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
             A11yLogger.log("A11yLaunch", "agent32 exists=" + new File(agent32Exe).exists());
             java.util.List<String> cmd = new java.util.ArrayList<>();
             cmd.add(sockBin);
-            cmd.add("--connect"); cmd.add(socketPath);
+            // SERVER mode: wine-a11y-sock binds the socket file itself, so the
+            // "connect: No such file or directory" failure of the old Java-bind
+            // design (LocalServerSocket(String) binds the ABSTRACT namespace —
+            // no filesystem socket file is ever created) cannot happen. Agents
+            // spawn right after bind, before any client connects.
+            cmd.add("--sock"); cmd.add(socketPath);
             cmd.add("--wine"); cmd.add(runnerScript.getAbsolutePath());
             cmd.add("--agent"); cmd.add(agentExe);
             cmd.add("--agent32"); cmd.add(agent32Exe);
@@ -222,11 +230,11 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
 
         // Launch the wine-a11y-sock supervisor AFTER all env vars (including
         // WINEPREFIX from the activity) have been merged into envVars. The
-        // supervisor spawns `box64 wine agent.exe --stdio` and the Wine
-        // process needs WINEPREFIX, DISPLAY, LD_LIBRARY_PATH,
-        // BOX64_LD_LIBRARY_PATH, etc. to find the prefix and connect to
-        // the X server. Without these, Wine fails silently and the agent
-        // never starts.
+        // supervisor binds the socket, then spawns `box64 wine agent.exe
+        // --stdio` — the Wine process needs WINEPREFIX, DISPLAY,
+        // LD_LIBRARY_PATH, BOX64_LD_LIBRARY_PATH, etc. to find the prefix and
+        // connect to the X server. Without these, Wine fails silently and the
+        // agent never starts.
         if (accessibilityEnabled) {
             String socketPath = rootDir + "/" + AccessibilitySupervisor.SOCKET_NAME;
             launchA11ySupervisor(rootDir, socketPath, envVars);

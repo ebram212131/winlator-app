@@ -1,52 +1,56 @@
 package com.winlator.accessibility;
 
-import android.net.LocalServerSocket;
 import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
 import android.util.Log;
 
-import com.winlator.core.FileUtils;
-
 import java.io.BufferedReader;
-import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
-import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
-import java.util.List;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * AccessibilitySupervisor — Unix-domain socket layer + supervisor for
- * the Wine accessibility agent inside a Winlator container.
+ * AccessibilitySupervisor — Java side of the Wine accessibility bridge
+ * inside a Winlator container.
  *
- * Architecture (mirrors AT-SPI / at-spi2-registryd on GNU/Linux, but
- * uses a Unix domain socket instead of a TCP port so no port is ever
- * occupied on the host):
+ * Architecture (v11.16+, mirrored after Orca / AT-SPI, socket direction
+ * FIXED — this is the "C server, Java client" split):
  *
- *   • The supervisor binds an AF_UNIX socket at the path returned by
- *     {@link #socketPath(String)}. The path lives inside the
- *     container's root directory (which is bind-mounted into the
- *     guest's prootfs namespace), so the guest's orca-wine-bridge
- *     agent can connect to the same path it sees.
+ *   • The C supervisor (wine-a11y-sock, launched by
+ *     GuestProgramLauncherComponent) IS THE SOCKET SERVER. It binds an
+ *     AF_UNIX filesystem socket at {@link #socketPath(String)} — directly
+ *     under the container root, so the path is identical for both sides —
+ *     and spawns the Wine agents over stdio pipes IMMEDIATELY after bind
+ *     (race-free by construction: agents exist before any client connects).
  *
- *   • The host side speaks the events through the OFFICIAL Prism
- *     Android bindings (see {@link PrismSpeechSink}) — no custom
- *     bindings are written.
+ *   • THIS class is the socket CLIENT — the screen-reader side, like Orca
+ *     connecting to the accessibility bus. Android's public LocalSocket API
+ *     can connect to a FILESYSTEM-namespace socket but cannot serve one
+ *     (LocalServerSocket(String) binds the ABSTRACT namespace, which was the
+ *     root cause of the "connect: No such file or directory" failure loop in
+ *     v11.15 and earlier — the C binary waited 30 seconds for a filesystem
+ *     socket that never existed and exited before ever spawning bridge.exe).
  *
- *   • Every utterance is spoken with {@code interrupt=true} so a new
- *     event cancels any in-progress speech (speech-dispatcher
- *     "important priority" style), avoiding the stale-queue
- *     annoyance GNU/Linux users suffer from with speech-dispatcher.
+ *   • The client connect loop is EVENT-DRIVEN with NO fixed timeout: it
+ *     retries every 250 ms until the C server's socket appears or the
+ *     supervisor is stopped, and it reconnects automatically whenever the
+ *     bridge (container) restarts.
+ *
+ *   • The host side speaks the events through the OFFICIAL Prism Android
+ *     bindings (see {@link PrismSpeechSink}) — no custom bindings are
+ *     written.
+ *
+ *   • Every utterance is spoken with interrupt=true so a new event cancels
+ *     any in-progress speech (speech-dispatcher "important priority" style).
  *
  * Protocol (simple line-based JSON over the Unix socket):
- *   from guest: {"event":"a11y-connected","pid":1234}
- *               {"event":"a11y-object-changed","role":"button","name":"OK"}
- *               {"event":"a11y-focus-changed","role":"menuitem","name":"File"}
- *               {"event":"a11y-exit"}
- *   from host:  {"cmd":"speak","text":"File menu item"}
- *               {"cmd":"ping"}
- *               {"cmd":"exit"}
+ *   from the agents (relayed verbatim by wine-a11y-sock to this client):
+ *               {"type":"event","event":"focus","node":{"name":"OK","role":43,...}}
+ *               {"type":"event","event":"foreground","node":{"name":"Notepad",...}}
+ *               {"type":"event","event":"valueChange","node":{"name":"Volume","value":"50",...}}
+ *               {"id":7,"ok":true,"node":{...}}        (request response)
+ *               {"id":8,"ok":true,"agents":[{"bitness":64,"pid":123}]}
  */
 public final class AccessibilitySupervisor {
     public static final String TAG = "AccessibilitySupervisor";
@@ -55,19 +59,22 @@ public final class AccessibilitySupervisor {
     public static final String ENV_ACCESSIBILITY_ENABLED = "WINE_A11Y_SUPERVISOR";
     /** Env var pointing at the orca-wine-bridge extension path inside the guest. */
     public static final String ENV_ORCA_BRIDGE_PATH = "ORCA_WINE_BRIDGE_PATH";
-    /** Env var giving the Unix socket path the guest should connect to. */
+    /** Env var giving the Unix socket path the bridge serves. */
     public static final String ENV_A11Y_SOCKET_PATH = "WINE_A11Y_SOCKET_PATH";
 
     /** Socket filename inside the container root (relative). */
     public static final String SOCKET_NAME = "a11y-supervisor.sock";
 
+    /** Delay between connect attempts (event-driven retry, no fixed timeout). */
+    private static final long CONNECT_RETRY_MS = 250;
+
     private static AccessibilitySupervisor instance;
     private static final Object lock = new Object();
 
-    private LocalServerSocket serverSocket;
-    private Thread acceptThread;
-    private final List<LocalSocket> clients = new CopyOnWriteArrayList<>();
+    private volatile LocalSocket socket;
+    private Thread connectThread;
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private volatile boolean connected = false;
     private String currentSocketPath;
 
     public interface SpeechSink {
@@ -90,75 +97,47 @@ public final class AccessibilitySupervisor {
 
     /**
      * Compute the absolute socket path for a given container root.
-     * The socket is placed directly under the container root directory
-     * so that proot/bind-mount exposes it at the same path inside the
-     * guest namespace.
+     * The C supervisor binds the socket directly under the container root
+     * directory; the file is therefore visible to this app (the app's own
+     * files dir) at exactly this path.
      */
     public static String socketPath(String containerRootPath) {
         return containerRootPath + "/" + SOCKET_NAME;
     }
 
     /**
-     * Start the supervisor on a Unix domain socket bound at
-     * {@code socketPath}. No TCP port is used.
+     * Start the Java client side: remember the socket path the C supervisor
+     * will bind and start the event-driven connect loop. It does NOT create
+     * or delete the socket file — the file belongs to wine-a11y-sock
+     * (server), and the client simply waits for it to appear.
+     *
+     * Safe to call at any point relative to container startup: the loop
+     * retries until the bridge's socket exists.
      *
      * @param containerRootPath absolute path to the container's root
      *                          directory on the host filesystem.
      */
     public void start(String containerRootPath) {
         if (running.getAndSet(true)) {
-            A11yLogger.log(TAG, "Supervisor already running on " + currentSocketPath);
+            A11yLogger.log(TAG, "start: already running on " + currentSocketPath);
             return;
         }
         currentSocketPath = socketPath(containerRootPath);
-        A11yLogger.log(TAG, "start: binding socket at " + currentSocketPath);
-        // Clean up any stale socket file from a previous run.
-        File sockFile = new File(currentSocketPath);
-        if (sockFile.exists()) {
-            A11yLogger.log(TAG, "start: removing stale socket file");
-            FileUtils.delete(sockFile);
-        }
-        File parent = sockFile.getParentFile();
-        if (parent != null && !parent.exists()) {
-            A11yLogger.log(TAG, "start: creating parent dir " + parent.getAbsolutePath());
-            parent.mkdirs();
-        }
-
-        acceptThread = new Thread(() -> acceptLoop(currentSocketPath), "a11y-supervisor");
-        acceptThread.setDaemon(true);
-        acceptThread.start();
-        A11yLogger.log(TAG, "Supervisor started on Unix socket " + currentSocketPath);
-        // The welcome speak is deferred to when wine-a11y-sock connects
-        // (handleClient) — that is the real signal that the agent is up.
-        // Speaking here would run on whatever thread start() was called
-        // from, which may not have a Looper (crash: "Can't toast on a
-        // thread that has not called Looper.prepare()").
+        A11yLogger.log(TAG, "start: Java client side up; will connect to the C server socket at "
+                + currentSocketPath + " (event-driven retry, no fixed timeout)");
+        connectThread = new Thread(this::connectLoop, "a11y-bridge-connect");
+        connectThread.setDaemon(true);
+        connectThread.start();
     }
 
-    /** Backward-compatible start() — only call after {@link #start(String)}. */
-    public void start() {
-        if (currentSocketPath == null) {
-            Log.w(TAG, "start() called without a container root; using cache dir fallback");
-            File cache = new File("/data/data/com.winlator/cache");
-            start(cache.getAbsolutePath());
-        }
-    }
-
-    /** Stop the supervisor and close all sockets. */
+    /** Stop the supervisor and close everything. */
     public void stop() {
         if (!running.getAndSet(false)) return;
-        try {
-            if (serverSocket != null) serverSocket.close();
-        } catch (IOException ignored) {}
-        for (LocalSocket s : clients) {
-            try { s.close(); } catch (IOException ignored) {}
-        }
-        clients.clear();
-        if (acceptThread != null) acceptThread.interrupt();
-        if (currentSocketPath != null) {
-            File f = new File(currentSocketPath);
-            if (f.exists()) FileUtils.delete(f);
-        }
+        connected = false;
+        Thread t = connectThread;
+        if (t != null) t.interrupt();
+        connectThread = null;
+        closeSocket();
         if (speechSink instanceof PrismSpeechSink) {
             try { ((PrismSpeechSink) speechSink).stop(); } catch (Throwable ignored) {}
         }
@@ -167,95 +146,81 @@ public final class AccessibilitySupervisor {
 
     public boolean isRunning() { return running.get(); }
 
+    public boolean isConnected() { return connected; }
+
     public String getSocketPath() { return currentSocketPath; }
 
-    /** Send a "speak" command to every connected bridge. */
-    public void speak(String text) {
-        for (LocalSocket s : clients) {
-            try {
-                OutputStream os = s.getOutputStream();
-                os.write(("{'cmd':'speak','text':'" + escape(text) + "'}\n").getBytes(StandardCharsets.UTF_8));
-                os.flush();
-            } catch (IOException ignored) {}
-        }
-        // Always also speak on the host side with interrupt=true
-        // so the user hears the most recent event immediately and
-        // any stale queued speech is cancelled.
-        if (speechSink != null) speechSink.speak(text);
-    }
-
-    /**
-     * Cancel any in-progress speech — mirrors NVDA's {@code speech.cancelSpeech()}
-     * which fires when the user presses Ctrl (alone) or any ordinary key.
-     *
-     * Calls {@link PrismSpeechSink#stop()} which flushes the TTS queue
-     * (QUEUE_FLUSH) and stops any current utterance.
-     */
-    public void cancelSpeech() {
-        if (!running.get()) return;
-        if (speechSink instanceof PrismSpeechSink) {
-            try { ((PrismSpeechSink) speechSink).stop(); }
-            catch (Throwable ignored) {}
+    private void closeSocket() {
+        LocalSocket s = socket;
+        socket = null;
+        if (s != null) {
+            try { s.close(); } catch (IOException ignored) {}
         }
     }
 
-    /** Tell the bridges to shut down gracefully. */
-    public void requestExit() {
-        for (LocalSocket s : clients) {
-            try {
-                OutputStream os = s.getOutputStream();
-                os.write("{'cmd':'exit'}\n".getBytes(StandardCharsets.UTF_8));
-                os.flush();
-            } catch (IOException ignored) {}
-        }
-    }
-
-    private void acceptLoop(String path) {
-        try {
-            serverSocket = new LocalServerSocket(path);
-            A11yLogger.log(TAG, "acceptLoop: LocalServerSocket bound OK at " + path);
-        } catch (IOException e) {
-            A11yLogger.error(TAG, "acceptLoop: Cannot bind Unix socket at " + path, e);
-            running.set(false);
-            return;
-        }
-
-        A11yLogger.log(TAG, "acceptLoop: waiting for wine-a11y-sock to connect...");
+    /** Event-driven connect loop — retries with no fixed timeout until the
+     * C server's socket appears, the supervisor stops, or the thread is
+     * interrupted. On success hands the connection to the reader. */
+    private void connectLoop() {
+        A11yLogger.log(TAG, "connectLoop: waiting for wine-a11y-sock server socket at " + currentSocketPath);
         while (running.get()) {
+            LocalSocket s = new LocalSocket();
             try {
-                LocalSocket client = serverSocket.accept();
-                clients.add(client);
-                A11yLogger.log(TAG, "acceptLoop: CLIENT CONNECTED fd=" + client.getFileDescriptor());
-                handleClient(client);
+                s.connect(new LocalSocketAddress(currentSocketPath,
+                        LocalSocketAddress.Namespace.FILESYSTEM));
             } catch (IOException e) {
-                if (running.get()) A11yLogger.warn(TAG, "acceptLoop: accept() failed: " + e.getMessage());
+                // Server not up yet (ENOENT / ECONNREFUSED) or transient
+                // failure — close and retry. Never gives up while running:
+                // the bridge may start later or restart with the container.
+                try { s.close(); } catch (IOException ignored) {}
+                if (!running.get()) return;
+                try {
+                    Thread.sleep(CONNECT_RETRY_MS);
+                } catch (InterruptedException ie) {
+                    return;
+                }
+                continue;
             }
+            if (!running.get()) {
+                try { s.close(); } catch (IOException ignored) {}
+                return;
+            }
+            socket = s;
+            connected = true;
+            try {
+                readLoop(s);
+            } finally {
+                connected = false;
+                closeSocket();
+            }
+            if (!running.get()) return;
+            // Bridge connection dropped (agent server exited with its
+            // container) — keep the loop alive so a restarted container's
+            // fresh C server is picked up immediately.
+            A11yLogger.log(TAG, "connectLoop: connection dropped; retrying");
         }
-        A11yLogger.log(TAG, "acceptLoop: exiting (running=false)");
+        A11yLogger.log(TAG, "connectLoop: exiting (running=false)");
     }
 
-    private void handleClient(LocalSocket client) {
-        A11yLogger.log(TAG, "handleClient: wine-a11y-sock connected! Speaking welcome.");
+    /** Read JSON lines from the C supervisor until EOF/error. */
+    private void readLoop(LocalSocket s) {
+        A11yLogger.log(TAG, "readLoop: CONNECTED to wine-a11y-sock server at " + currentSocketPath
+                + " — bridge agents are served; speaking welcome");
         try {
             speak("Accessibility bridge connected.");
         } catch (Throwable t) {
-            A11yLogger.error(TAG, "handleClient: welcome speak failed", t);
+            A11yLogger.error(TAG, "welcome speak failed", t);
         }
-        Thread reader = new Thread(() -> {
-            try (BufferedReader br = new BufferedReader(new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while (running.get() && (line = br.readLine()) != null) {
-                    processMessage(line);
-                }
-            } catch (IOException ignored) {}
-            finally {
-                clients.remove(client);
-                try { client.close(); } catch (IOException ignored) {}
-                Log.i(TAG, "Bridge disconnected");
+        try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while (running.get() && (line = br.readLine()) != null) {
+                processMessage(line);
             }
-        }, "a11y-bridge-reader");
-        reader.setDaemon(true);
-        reader.start();
+        } catch (IOException e) {
+            A11yLogger.warn(TAG, "readLoop: read failed: " + e.getMessage());
+        }
+        A11yLogger.log(TAG, "readLoop: bridge connection closed");
     }
 
     private void processMessage(String line) {
@@ -268,6 +233,8 @@ public final class AccessibilitySupervisor {
         String description = extractJsonField(line, "description");
 
         if (event == null) {
+            // Responses ({"id":...,"ok":true,...}) and heartbeats carry no
+            // "event" — nothing to speak.
             A11yLogger.log(TAG, "processMessage: no 'event' field, skipping (type=" + type + ")");
             return;
         }
@@ -322,6 +289,28 @@ public final class AccessibilitySupervisor {
         }
     }
 
+    /** Speech goes to the host speech sink only — the Wine agents handle
+     * in-app speech themselves (controllerSpeak), so nothing is written
+     * back into the socket. */
+    public void speak(String text) {
+        if (speechSink != null) speechSink.speak(text);
+    }
+
+    /**
+     * Cancel any in-progress speech — mirrors NVDA's {@code speech.cancelSpeech()}
+     * which fires when the user presses Ctrl (alone) or any ordinary key.
+     *
+     * Calls {@link PrismSpeechSink#stop()} which flushes the TTS queue
+     * (QUEUE_FLUSH) and stops any current utterance.
+     */
+    public void cancelSpeech() {
+        if (!running.get()) return;
+        if (speechSink instanceof PrismSpeechSink) {
+            try { ((PrismSpeechSink) speechSink).stop(); }
+            catch (Throwable ignored) {}
+        }
+    }
+
     /** Very small JSON field extractor; handles quoted strings. */
     private static String extractJsonField(String json, String field) {
         if (json == null || field == null) return null;
@@ -347,9 +336,5 @@ public final class AccessibilitySupervisor {
         int end = start;
         while (end < json.length() && ",}] \n\r".indexOf(json.charAt(end)) < 0) end++;
         return json.substring(start, end);
-    }
-
-    private static String escape(String text) {
-        return text == null ? "" : text.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n");
     }
 }
