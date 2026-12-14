@@ -23,6 +23,7 @@ import com.winlator.xenvironment.RootFS;
 
 import java.io.File;
 import java.util.List;
+import java.util.Map;
 
 public class GuestProgramLauncherComponent extends EnvironmentComponent {
     private String guestExecutable;
@@ -103,7 +104,7 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
      * to the socket. The Java supervisor reads events and speaks them via
      * Prism/TalkBack.
      */
-    private void launchA11ySupervisor(File rootDir, String socketPath) {
+    private void launchA11ySupervisor(File rootDir, String socketPath, EnvVars envVars) {
         try {
             RootFS rootFS = environment.getRootFS();
             // Write a wrapper script that runs `box64 wine "$@"` — wine-a11y-sock
@@ -121,21 +122,37 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
             String agentExe = rootDir + "/usr/local/bin/wine-a11y-bridge.exe";
             String agent32Exe = rootDir + "/usr/local/bin/wine-a11y-bridge32.exe";
             String logPath = rootDir + "/a11y-supervisor.log";
-            String command = sockBin +
-                " --connect " + socketPath +
-                " --wine " + runnerScript.getAbsolutePath() +
-                " --agent " + agentExe +
-                " --agent32 " + agent32Exe +
-                " --log " + logPath;
 
-            // Launch with the same env vars as the guest program (PATH, etc.).
-            EnvVars sockEnvVars = new EnvVars();
-            sockEnvVars.put("PATH", rootDir + "/usr/local/bin:" + rootDir + "/system/bin");
-            sockEnvVars.put("HOME", rootDir + RootFS.HOME_PATH);
-            sockEnvVars.put("TMPDIR", rootDir + "/tmp");
-            a11ySockPid = ProcessHelper.exec(command, sockEnvVars, rootDir, null);
+            // Use ProcessBuilder directly (not ProcessHelper.exec) so we can
+            // redirect stdout+stderr to a log file. ProcessHelper.exec() sends
+            // everything to /dev/null when no debug callbacks are registered,
+            // which hides all errors from wine-a11y-sock and the agents.
+            java.util.List<String> cmd = new java.util.ArrayList<>();
+            cmd.add(sockBin);
+            cmd.add("--connect"); cmd.add(socketPath);
+            cmd.add("--wine"); cmd.add(runnerScript.getAbsolutePath());
+            cmd.add("--agent"); cmd.add(agentExe);
+            cmd.add("--agent32"); cmd.add(agent32Exe);
+            cmd.add("--log"); cmd.add(logPath);
+
+            ProcessBuilder pb = new ProcessBuilder(cmd).directory(rootDir);
+            pb.redirectOutput(new File(logPath));
+            pb.redirectErrorStream(true);
+            // Pass ALL env vars from execGuestProgram (WINEPREFIX, DISPLAY,
+            // LD_LIBRARY_PATH, BOX64_LD_LIBRARY_PATH, PATH, HOME, TMPDIR,
+            // WINEESYNC, ANDROID_SYSVSHM_SERVER, etc.) — the Wine process
+            // spawned by wine-a11y-sock needs every one of these.
+            Map<String, String> pbEnv = pb.environment();
+            for (String name : envVars) pbEnv.put(name, envVars.get(name));
+
+            java.lang.Process process = pb.start();
+            java.lang.reflect.Field pidField = process.getClass().getDeclaredField("pid");
+            pidField.setAccessible(true);
+            a11ySockPid = pidField.getInt(process);
+            pidField.setAccessible(false);
+            // Don't waitFor — let it run in the background.
             if (a11ySockPid > 0) {
-                android.util.Log.i("GuestProgramLauncher", "wine-a11y-sock launched pid=" + a11ySockPid + " connect=" + socketPath);
+                android.util.Log.i("GuestProgramLauncher", "wine-a11y-sock launched pid=" + a11ySockPid + " log=" + logPath);
             } else {
                 android.util.Log.w("GuestProgramLauncher", "wine-a11y-sock launch failed");
             }
@@ -161,28 +178,26 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
         envVars.put("BOX64_LD_LIBRARY_PATH", rootDir+"/lib/x86_64-linux-gnu");
         envVars.put("ANDROID_SYSVSHM_SERVER", rootDir+UnixSocketConfig.SYSVSHM_SERVER_PATH);
 
-        // Accessibility (orca-wine-bridge): launch the wine-a11y-sock
-        // supervisor which spawns the Wine agents and connects to the
-        // Java AccessibilitySupervisor's Unix socket. The supervisor
-        // relays agent events (focus changes, menu selections, etc.)
-        // to the Java side, which speaks them via Prism/TalkBack.
-        //
-        // Architecture:
-        //   Wine agents (.exe, x86_64/x86) → stdio → wine-a11y-sock →
-        //   AF_UNIX socket → Java AccessibilitySupervisor → PrismSpeechSink
-        //
-        // wine-a11y-sock is an ARM64 Android binary (built with NDK)
-        // that runs natively on the host. It spawns `wine <agent>.exe
-        // --stdio` via a wrapper script (box64 wine), reads agent stdout,
-        // and forwards JSON events to the connected Java supervisor.
+        // Accessibility env vars (needed by the Wine agents).
         if (accessibilityEnabled) {
             String socketPath = rootDir + "/" + AccessibilitySupervisor.SOCKET_NAME;
             envVars.put(AccessibilitySupervisor.ENV_ACCESSIBILITY_ENABLED, "1");
             envVars.put(AccessibilitySupervisor.ENV_A11Y_SOCKET_PATH, socketPath);
-            launchA11ySupervisor(rootDir, socketPath);
         }
 
         if (this.envVars != null) envVars.putAll(this.envVars);
+
+        // Launch the wine-a11y-sock supervisor AFTER all env vars (including
+        // WINEPREFIX from the activity) have been merged into envVars. The
+        // supervisor spawns `box64 wine agent.exe --stdio` and the Wine
+        // process needs WINEPREFIX, DISPLAY, LD_LIBRARY_PATH,
+        // BOX64_LD_LIBRARY_PATH, etc. to find the prefix and connect to
+        // the X server. Without these, Wine fails silently and the agent
+        // never starts.
+        if (accessibilityEnabled) {
+            String socketPath = rootDir + "/" + AccessibilitySupervisor.SOCKET_NAME;
+            launchA11ySupervisor(rootDir, socketPath, envVars);
+        }
 
         File shmDir = new File(rootDir, "/tmp/shm");
         if (!shmDir.isDirectory()) shmDir.mkdirs();
