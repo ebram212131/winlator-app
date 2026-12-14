@@ -585,14 +585,31 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
         if (container != null && container.getAccessibilityEnabled()) {
             A11yLogger.log("XServerDisplay", "Accessibility ENABLED. rootPath=" + rootPath);
             final String frootPath = rootPath;
+            // Bind the supervisor socket FIRST (before Prism init) so
+            // wine-a11y-sock can connect immediately. Prism init can take
+            // 10+ seconds (TTS engine warmup), and wine-a11y-sock's
+            // --connect retry loop would time out before the socket is
+            // ready. By binding the socket on the UI thread and deferring
+            // PrismSpeechSink creation to a background thread, the socket
+            // is ready in milliseconds.
             runOnUiThread(() -> {
                 try {
-                    A11yLogger.log("XServerDisplay", "UI thread: creating PrismSpeechSink + starting supervisor");
                     AccessibilitySupervisor supervisor = AccessibilitySupervisor.getInstance();
-                    View decorView = getWindow().getDecorView();
-                    supervisor.setSpeechSink(new PrismSpeechSink(this, decorView));
                     supervisor.start(frootPath);
-                    A11yLogger.log("XServerDisplay", "supervisor started, socket=" + supervisor.getSocketPath());
+                    A11yLogger.log("XServerDisplay", "supervisor started (socket bound), socket=" + supervisor.getSocketPath());
+                    // Now init Prism + set speech sink in a background thread
+                    // so the UI thread is not blocked for 10 seconds.
+                    final View decorView = getWindow().getDecorView();
+                    new Thread(() -> {
+                        try {
+                            A11yLogger.log("XServerDisplay", "background: creating PrismSpeechSink");
+                            PrismSpeechSink sink = new PrismSpeechSink(this, decorView);
+                            supervisor.setSpeechSink(sink);
+                            A11yLogger.log("XServerDisplay", "PrismSpeechSink created and set");
+                        } catch (Throwable t) {
+                            A11yLogger.error("XServerDisplay", "PrismSpeechSink creation failed", t);
+                        }
+                    }, "prism-init").start();
                 } catch (Throwable t) {
                     A11yLogger.error("XServerDisplay", "supervisor startup failed", t);
                 }
