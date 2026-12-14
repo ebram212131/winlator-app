@@ -1,6 +1,7 @@
 package com.winlator.accessibility;
 
 import android.content.Context;
+import android.speech.tts.TextToSpeech;
 import android.util.Log;
 import android.view.View;
 import android.view.accessibility.AccessibilityManager;
@@ -15,6 +16,7 @@ import com.snapchat.djinni.Outcome;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * PrismSpeechSink — host-side speech output for the accessibility
@@ -54,6 +56,10 @@ public final class PrismSpeechSink implements AccessibilitySupervisor.SpeechSink
     private AndroidTextToSpeechBackend backend;
     private volatile boolean initialized = false;
     private final Object initLock = new Object();
+    // Fallback: Android's built-in TextToSpeech (used when Prism backend is
+    // unavailable — e.g. BACKEND_NOT_AVAILABLE).
+    private TextToSpeech fallbackTts;
+    private volatile boolean fallbackReady = false;
 
     /** Backward-compatible constructor (no View — TalkBack auto-routing disabled). */
     public PrismSpeechSink(Context context) {
@@ -165,7 +171,8 @@ public final class PrismSpeechSink implements AccessibilitySupervisor.SpeechSink
     private void speakViaPrism(String text) {
         ensureInitialized();
         if (backend == null) {
-            Log.d(TAG, "speak() skipped (no backend): " + text);
+            A11yLogger.log(TAG, "speakViaPrism: backend null, using Android TTS fallback");
+            speakViaFallbackTts(text);
             return;
         }
         try {
@@ -186,19 +193,59 @@ public final class PrismSpeechSink implements AccessibilitySupervisor.SpeechSink
 
     /** Stop any in-progress speech. Called by the supervisor on exit. */
     public void stop() {
-        if (backend == null) return;
-        try {
-            Outcome<Unit, BackendError> r = backend.stop();
-            if (r != null && r.errorOrNull() != null) {
-                Log.w(TAG, "stop() returned " + r.errorOrNull());
-            }
-        } catch (Throwable ignored) {}
+        if (backend != null) {
+            try {
+                Outcome<Unit, BackendError> r = backend.stop();
+                if (r != null && r.errorOrNull() != null) {
+                    Log.w(TAG, "stop() returned " + r.errorOrNull());
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (fallbackTts != null && fallbackReady) {
+            try { fallbackTts.stop(); } catch (Throwable ignored) {}
+        }
     }
 
     public void shutdown() {
-        if (backend == null) return;
-        try { backend.close(); } catch (Throwable ignored) {}
-        backend = null;
-        initialized = false;
+        if (backend != null) {
+            try { backend.close(); } catch (Throwable ignored) {}
+            backend = null;
+            initialized = false;
+        }
+        if (fallbackTts != null) {
+            try { fallbackTts.shutdown(); } catch (Throwable ignored) {}
+            fallbackTts = null;
+            fallbackReady = false;
+        }
+    }
+
+    private void ensureFallbackTts() {
+        if (fallbackReady || fallbackTts != null) return;
+        try {
+            A11yLogger.log(TAG, "ensureFallbackTts: initializing Android TextToSpeech");
+            fallbackTts = new TextToSpeech(context, status -> {
+                A11yLogger.log(TAG, "ensureFallbackTts: init status=" + status);
+                if (status == TextToSpeech.SUCCESS) {
+                    int r = fallbackTts.setLanguage(Locale.US);
+                    A11yLogger.log(TAG, "ensureFallbackTts: setLanguage=" + r);
+                    fallbackReady = true;
+                }
+            });
+        } catch (Throwable t) {
+            A11yLogger.error(TAG, "ensureFallbackTts failed", t);
+        }
+    }
+
+    private void speakViaFallbackTts(String text) {
+        if (!fallbackReady) ensureFallbackTts();
+        if (fallbackTts == null || !fallbackReady) {
+            A11yLogger.warn(TAG, "speakViaFallbackTts: TTS not ready, skipping: " + text);
+            return;
+        }
+        try {
+            fallbackTts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "a11y_" + System.currentTimeMillis());
+        } catch (Throwable t) {
+            A11yLogger.error(TAG, "speakViaFallbackTts failed", t);
+        }
     }
 }

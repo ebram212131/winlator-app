@@ -112,10 +112,21 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
             String box64Path = rootDir + "/usr/local/bin/box64";
             String wineBinPath = rootDir + rootFS.getWinePath() + "/bin/wine";
             File runnerScript = new File(rootDir, "/usr/local/bin/wine-a11y-runner.sh");
-            String script = "#!/system/bin/sh\nexec \"" + box64Path + "\" \"" + wineBinPath + "\" \"$@\"\n";
+            // The runner script sets LD_LIBRARY_PATH and BOX64_LD_LIBRARY_PATH BEFORE
+            // execing box64+wine, because wine-a11y-sock itself must NOT have
+            // LD_LIBRARY_PATH set (it points at the container rootfs whose libc.so
+            // is a GNU linker script, not an ELF — the dynamic linker would fail
+            // with "bad ELF magic"). wine-a11y-sock uses Android system libs;
+            // the runner script restores the Wine-specific paths for box64+wine.
+            String libPath = rootDir + "/usr/lib";
+            String box64LibPath = rootDir + "/lib/x86_64-linux-gnu";
+            String script = "#!/system/bin/sh\n" +
+                "export LD_LIBRARY_PATH=\"" + libPath + "\"\n" +
+                "export BOX64_LD_LIBRARY_PATH=\"" + box64LibPath + "\"\n" +
+                "exec \"" + box64Path + "\" \"" + wineBinPath + "\" \"$@\"\n";
             FileUtils.writeString(runnerScript, script);
             runnerScript.setExecutable(true);
-            A11yLogger.log("A11yLaunch", "runner script: " + script.trim());
+            A11yLogger.log("A11yLaunch", "runner script:\n" + script);
             A11yLogger.log("A11yLaunch", "box64 exists=" + new File(box64Path).exists() + " wine exists=" + new File(wineBinPath).exists());
             String sockBin = rootDir + "/usr/local/bin/wine-a11y-sock";
             String agentExe = rootDir + "/usr/local/bin/wine-a11y-bridge.exe";
@@ -124,12 +135,6 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
             A11yLogger.log("A11yLaunch", "sockBin exists=" + new File(sockBin).exists());
             A11yLogger.log("A11yLaunch", "agent64 exists=" + new File(agentExe).exists());
             A11yLogger.log("A11yLaunch", "agent32 exists=" + new File(agent32Exe).exists());
-            // Log all env vars being passed
-            StringBuilder envLog = new StringBuilder();
-            for (String name : envVars) {
-                envLog.append("  ").append(name).append("=").append(envVars.get(name)).append("\n");
-            }
-            A11yLogger.log("A11yLaunch", "envVars:\n" + envLog);
             java.util.List<String> cmd = new java.util.ArrayList<>();
             cmd.add(sockBin);
             cmd.add("--connect"); cmd.add(socketPath);
@@ -142,7 +147,19 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
             pb.redirectOutput(new File(logPath));
             pb.redirectErrorStream(true);
             Map<String, String> pbEnv = pb.environment();
-            for (String name : envVars) pbEnv.put(name, envVars.get(name));
+            // Copy env vars BUT remove LD_LIBRARY_PATH and BOX64_LD_LIBRARY_PATH
+            // — wine-a11y-sock is an ARM64 Android binary that needs Android's
+            // system libc, NOT the container rootfs's libc.so (which is a linker
+            // script and causes "bad ELF magic"). The runner script restores
+            // these paths for the wine subprocess.
+            for (String name : envVars) {
+                if (name.equals("LD_LIBRARY_PATH") || name.equals("BOX64_LD_LIBRARY_PATH")) {
+                    A11yLogger.log("A11yLaunch", "  skipping " + name + " (would break wine-a11y-sock)");
+                    continue;
+                }
+                pbEnv.put(name, envVars.get(name));
+            }
+            A11yLogger.log("A11yLaunch", "wine-a11y-sock env: LD_LIBRARY_PATH and BOX64_LD_LIBRARY_PATH removed (runner script sets them for wine)");
             java.lang.Process process = pb.start();
             java.lang.reflect.Field pidField = process.getClass().getDeclaredField("pid");
             pidField.setAccessible(true);
@@ -153,7 +170,6 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
             } else {
                 A11yLogger.warn("A11yLaunch", "wine-a11y-sock launch FAILED pid=" + a11ySockPid);
             }
-            // Wait for exit in a separate thread and log the result + log tail
             final int fpid = a11ySockPid;
             new Thread(() -> {
                 try {
