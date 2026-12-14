@@ -131,7 +131,9 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
             String sockBin = rootDir + "/usr/local/bin/wine-a11y-sock";
             String agentExe = rootDir + "/usr/local/bin/wine-a11y-bridge.exe";
             String agent32Exe = rootDir + "/usr/local/bin/wine-a11y-bridge32.exe";
-            String logPath = rootDir + "/a11y-supervisor.log";
+            String logPath = A11yLogger.getLogFilePath();
+            if (logPath == null) logPath = rootDir + "/a11y-supervisor.log";
+            final String flogPath = logPath;
             A11yLogger.log("A11yLaunch", "sockBin exists=" + new File(sockBin).exists());
             A11yLogger.log("A11yLaunch", "agent64 exists=" + new File(agentExe).exists());
             A11yLogger.log("A11yLaunch", "agent32 exists=" + new File(agent32Exe).exists());
@@ -141,7 +143,7 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
             cmd.add("--wine"); cmd.add(runnerScript.getAbsolutePath());
             cmd.add("--agent"); cmd.add(agentExe);
             cmd.add("--agent32"); cmd.add(agent32Exe);
-            cmd.add("--log"); cmd.add(logPath);
+            cmd.add("--log"); cmd.add(flogPath);
             A11yLogger.log("A11yLaunch", "command: " + String.join(" ", cmd));
             ProcessBuilder pb = new ProcessBuilder(cmd).directory(rootDir);
             pb.redirectOutput(new File(logPath));
@@ -175,7 +177,7 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
                 try {
                     int exitCode = process.waitFor();
                     A11yLogger.log("A11yLaunch", "wine-a11y-sock EXITED pid=" + fpid + " exitCode=" + exitCode);
-                    File lf = new File(logPath);
+                    File lf = new File(flogPath);
                     if (lf.exists()) {
                         byte[] buf = new byte[(int) Math.min(lf.length(), 2000)];
                         try (java.io.FileInputStream fis = new java.io.FileInputStream(lf)) {

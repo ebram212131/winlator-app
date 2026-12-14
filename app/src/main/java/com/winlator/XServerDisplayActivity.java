@@ -574,49 +574,37 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
             envVars.putAll(overrideEnvVars);
             overrideEnvVars = null;
         }
-        environment.startEnvironmentComponents();
-
-        // Start the accessibility supervisor if the container has it enabled.
-        // The supervisor binds a Unix domain socket inside the container
-        // root (bind-mounted into the guest's proot namespace) — no TCP
-        // port is occupied on the host. The guest's orca-wine-bridge
-        // agent connects to the socket path given by WINE_A11Y_SOCKET_PATH
-        // and reports a11y events (mirrors AT-SPI on GNU/Linux).
+        // Bind the accessibility supervisor socket BEFORE launching any
+        // environment components (including wine-a11y-sock). The socket
+        // must be ready before wine-a11y-sock tries to --connect.
+        // AccessibilitySupervisor.start() spawns its own daemon thread for
+        // the accept loop, so it doesn't block the current thread.
         if (container != null && container.getAccessibilityEnabled()) {
-            A11yLogger.log("XServerDisplay", "Accessibility ENABLED. rootPath=" + rootPath);
-            final String frootPath = rootPath;
-            // Bind the supervisor socket FIRST (before Prism init) so
-            // wine-a11y-sock can connect immediately. Prism init can take
-            // 10+ seconds (TTS engine warmup), and wine-a11y-sock's
-            // --connect retry loop would time out before the socket is
-            // ready. By binding the socket on the UI thread and deferring
-            // PrismSpeechSink creation to a background thread, the socket
-            // is ready in milliseconds.
-            runOnUiThread(() -> {
+            A11yLogger.log("XServerDisplay", "Accessibility ENABLED. Binding socket BEFORE environment components. rootPath=" + rootPath);
+            AccessibilitySupervisor supervisor = AccessibilitySupervisor.getInstance();
+            supervisor.start(rootPath);
+            A11yLogger.log("XServerDisplay", "supervisor socket bound: " + supervisor.getSocketPath());
+            // Init Prism + set speech sink in a background thread (Prism
+            // init takes 10+ seconds; don't block the launch on it).
+            final View decorView = getWindow().getDecorView();
+            new Thread(() -> {
                 try {
-                    AccessibilitySupervisor supervisor = AccessibilitySupervisor.getInstance();
-                    supervisor.start(frootPath);
-                    A11yLogger.log("XServerDisplay", "supervisor started (socket bound), socket=" + supervisor.getSocketPath());
-                    // Now init Prism + set speech sink in a background thread
-                    // so the UI thread is not blocked for 10 seconds.
-                    final View decorView = getWindow().getDecorView();
-                    new Thread(() -> {
-                        try {
-                            A11yLogger.log("XServerDisplay", "background: creating PrismSpeechSink");
-                            PrismSpeechSink sink = new PrismSpeechSink(this, decorView);
-                            supervisor.setSpeechSink(sink);
-                            A11yLogger.log("XServerDisplay", "PrismSpeechSink created and set");
-                        } catch (Throwable t) {
-                            A11yLogger.error("XServerDisplay", "PrismSpeechSink creation failed", t);
-                        }
-                    }, "prism-init").start();
+                    A11yLogger.log("XServerDisplay", "background: creating PrismSpeechSink");
+                    PrismSpeechSink sink = new PrismSpeechSink(this, decorView);
+                    supervisor.setSpeechSink(sink);
+                    A11yLogger.log("XServerDisplay", "PrismSpeechSink created and set");
                 } catch (Throwable t) {
-                    A11yLogger.error("XServerDisplay", "supervisor startup failed", t);
+                    A11yLogger.error("XServerDisplay", "PrismSpeechSink creation failed", t);
                 }
-            });
+            }, "prism-init").start();
         } else {
             A11yLogger.log("XServerDisplay", "Accessibility NOT enabled.");
         }
+
+        environment.startEnvironmentComponents();
+
+        // (The supervisor socket is already bound above — wine-a11y-sock
+        // launched by startEnvironmentComponents will connect to it.)
 
         winHandler.start();
         envVars.clear();

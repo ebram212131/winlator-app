@@ -31,6 +31,11 @@ public final class A11yLogger {
 
     private A11yLogger() {}
 
+    /** Return the log file path so wine-a11y-sock can write to the same file. */
+    public static String getLogFilePath() {
+        return logFile != null ? logFile.getAbsolutePath() : null;
+    }
+
     public static void init(Context context) {
         try {
             File logDir = new File(context.getExternalFilesDir(null), "logs");

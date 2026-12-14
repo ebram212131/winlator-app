@@ -8,8 +8,8 @@ android {
         applicationId 'com.winlator'
         minSdkVersion 26
         targetSdkVersion 28
-        versionCode 45
-        versionName "11.14-a11y"
+        versionCode 46
+        versionName "11.15-a11y"
 
         ndk {
             abiFilters 'arm64-v8a'
