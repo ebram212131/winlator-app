@@ -30,6 +30,10 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
     private String guestExecutable;
     private static int pid = -1;
     private static int a11ySockPid = -1;  // wine-a11y-sock process (accessibility supervisor)
+    // v11.17 launch gate — released when wine-a11y-sock writes its READY line
+    // (socket bound + Wine agents spawned) or when the supervisor exits.
+    private static java.util.concurrent.CountDownLatch a11yReadyLatch;
+    private static volatile boolean a11yReadyOk;
     private EnvVars envVars;
     private String box64Preset = Box64Preset.CONSERVATIVE;
     private boolean accessibilityEnabled = false;
@@ -154,7 +158,11 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
             cmd.add("--log"); cmd.add(flogPath);
             A11yLogger.log("A11yLaunch", "command: " + String.join(" ", cmd));
             ProcessBuilder pb = new ProcessBuilder(cmd).directory(rootDir);
-            pb.redirectOutput(new File(logPath));
+            // v11.17: keep the supervisor's stdout as a PIPE so the gate can
+            // watch for the READY line (socket bound + agents spawned). The
+            // watcher thread below tees every line into the a11y log, so the
+            // on-disk log keeps exactly what it used to contain (plus
+            // "[sock] "-prefixed supervisor stdout).
             pb.redirectErrorStream(true);
             Map<String, String> pbEnv = pb.environment();
             // Copy env vars BUT remove LD_LIBRARY_PATH and BOX64_LD_LIBRARY_PATH
@@ -170,6 +178,9 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
                 pbEnv.put(name, envVars.get(name));
             }
             A11yLogger.log("A11yLaunch", "wine-a11y-sock env: LD_LIBRARY_PATH and BOX64_LD_LIBRARY_PATH removed (runner script sets them for wine)");
+            // Fresh gate for this launch; the watcher thread releases it.
+            a11yReadyLatch = new java.util.concurrent.CountDownLatch(1);
+            a11yReadyOk = false;
             java.lang.Process process = pb.start();
             java.lang.reflect.Field pidField = process.getClass().getDeclaredField("pid");
             pidField.setAccessible(true);
@@ -180,6 +191,34 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
             } else {
                 A11yLogger.warn("A11yLaunch", "wine-a11y-sock launch FAILED pid=" + a11ySockPid);
             }
+            // v11.17: watch the supervisor's stdout — the C server writes a
+            // single "READY" line ONLY after it has bound the filesystem
+            // socket and fork+execvp'd the Wine agents. Every line is teed
+            // into the a11y log so diagnostics stay in one place.
+            final java.io.InputStream sockOut = process.getInputStream();
+            new Thread(() -> {
+                try (java.io.BufferedReader br = new java.io.BufferedReader(
+                         new java.io.InputStreamReader(sockOut, java.nio.charset.StandardCharsets.UTF_8));
+                     java.io.FileOutputStream fos = new java.io.FileOutputStream(flogPath, true)) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        fos.write(("[sock] " + line + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        fos.flush();
+                        if (line.contains("READY") && !a11yReadyOk) {
+                            a11yReadyOk = true;
+                            A11yLogger.log("A11yLaunch", "watcher: READY from wine-a11y-sock (socket bound + agents spawned)");
+                            java.util.concurrent.CountDownLatch l = a11yReadyLatch;
+                            if (l != null) l.countDown();
+                        }
+                    }
+                } catch (Throwable t) {
+                    A11yLogger.error("A11yLaunch", "watcher: supervisor stdout watch failed", t);
+                } finally {
+                    A11yLogger.log("A11yLaunch", "watcher: wine-a11y-sock stdout closed (supervisor gone)");
+                    java.util.concurrent.CountDownLatch l = a11yReadyLatch;
+                    if (l != null) l.countDown();
+                }
+            }, "a11y-sock-stdout").start();
             final int fpid = a11ySockPid;
             new Thread(() -> {
                 try {
@@ -199,6 +238,42 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
             }, "a11y-sock-wait").start();
         } catch (Throwable t) {
             A11yLogger.error("A11yLaunch", "launchA11ySupervisor FAILED", t);
+            // Never leave the v11.17 launch gate stuck: if anything failed
+            // after the latch was created but before the stdout watcher took
+            // over, release it here so the guest program still starts.
+            java.util.concurrent.CountDownLatch l = a11yReadyLatch;
+            if (l != null) l.countDown();
+        }
+    }
+
+    /**
+     * v11.17 launch gate — "socket first, then the program".
+     *
+     * Blocks the caller (the environment-start background thread, NOT the
+     * UI thread) until the C supervisor reports READY — written on stdout
+     * only AFTER it has bound {@code <containerRoot>/a11y-supervisor.sock}
+     * and fork+execvp'd the Wine agents — or until the supervisor process
+     * exits (in which case accessibility is simply not available this
+     * session and the guest program still starts).
+     *
+     * Event-driven with NO fixed timeout: the wait ends on exactly one of
+     * the two real events (READY line / process exit), never on an
+     * arbitrary timer.
+     */
+    private void waitForA11ySupervisorReady() {
+        java.util.concurrent.CountDownLatch latch = a11yReadyLatch;
+        if (latch == null) return;  // supervisor never launched this session
+        A11yLogger.log("A11yLaunch", "GATE: waiting for wine-a11y-sock (socket OK + agents started) before starting the guest program");
+        try {
+            latch.await();
+        } catch (InterruptedException e) {
+            A11yLogger.warn("A11yLaunch", "GATE: interrupted while waiting for the supervisor");
+            return;
+        }
+        if (a11yReadyOk) {
+            A11yLogger.log("A11yLaunch", "GATE: a11y supervisor READY (socket bound, agents spawned) — starting the guest program now");
+        } else {
+            A11yLogger.warn("A11yLaunch", "GATE: wine-a11y-sock exited before READY — starting the guest program anyway (no a11y this session)");
         }
     }
 
@@ -237,7 +312,17 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
         // agent never starts.
         if (accessibilityEnabled) {
             String socketPath = rootDir + "/" + AccessibilitySupervisor.SOCKET_NAME;
+            // Reset the gate first: if the supervisor launch fails below, the
+            // gate stays closed-null and the guest program starts without
+            // waiting (launch failure is logged by launchA11ySupervisor).
+            a11yReadyLatch = null;
+            a11yReadyOk = false;
             launchA11ySupervisor(rootDir, socketPath, envVars);
+            // v11.17 — "socket first, then the program": the guest program
+            // (desktop or the selected file) starts only after wine-a11y-sock
+            // reports READY, i.e. only after the socket is bound and the
+            // agents have been started.
+            waitForA11ySupervisorReady();
         }
 
         File shmDir = new File(rootDir, "/tmp/shm");
