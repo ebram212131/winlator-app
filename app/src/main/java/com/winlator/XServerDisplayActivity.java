@@ -584,6 +584,11 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
         if (container != null && container.getAccessibilityEnabled()) {
             A11yLogger.log("XServerDisplay", "Accessibility ENABLED. Starting Java client side; the C server (wine-a11y-sock) binds the socket. rootPath=" + rootPath);
             AccessibilitySupervisor supervisor = AccessibilitySupervisor.getInstance();
+            // v11.18 — the user explicitly ticked the accessibility switch:
+            // if the a11y stack fails to come up, say so LOUDLY (dialog on
+            // the UI thread + spoken announcement) instead of silently
+            // starting the session without accessibility.
+            supervisor.setLaunchFailureListener((reason) -> showA11yFailureDialog(reason));
             supervisor.start(rootPath);
             A11yLogger.log("XServerDisplay", "client connect loop running, socket path: " + supervisor.getSocketPath());
             // Init Prism + set speech sink in a background thread (Prism
@@ -616,6 +621,37 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
         audioDriver = null;
         audioDriverConfig = null;
         wincomponents = null;
+    }
+
+    /**
+     * v11.18 — loud, understandable a11y failure report for the user who
+     * enabled accessibility (they ticked the switch themselves, so silence
+     * is the worst outcome). The guest program has already been released
+     * from the launch gate; this dialog only makes sure the user KNOWS
+     * accessibility is not running instead of discovering it by silence.
+     * Bilingual (EN + FA) so screen readers read a familiar language too.
+     */
+    private void showA11yFailureDialog(String reason) {
+        runOnUiThread(() -> {
+            try {
+                String message = "Accessibility was enabled for this container, but the accessibility server (wine-a11y-sock) could not be started.\n\n"
+                    + reason + "\n\n"
+                    + "The program will run WITHOUT accessibility. Details: Android/data/com.winlator/files/logs/a11y.log\n\n"
+                    + "دسترس‌پذیری برای این کانتینر فعال بود، اما سرور دسترس‌پذیری (wine-a11y-sock) راه‌اندازی نشد:\n"
+                    + reason + "\n"
+                    + "برنامه بدون دسترس‌پذیری اجرا می‌شود. جزئیات در فایل لاگ a11y.log است.";
+                ContentDialog dialog = new ContentDialog(this);
+                dialog.setTitle("Accessibility failed to start — راه‌اندازی دسترس‌پذیری ناموفق بود");
+                dialog.setMessage(message, R.drawable.content_dialog_type_alert);
+                dialog.findViewById(R.id.BTCancel).setVisibility(View.GONE);
+                dialog.setOnConfirmCallback(() -> { });
+                dialog.setCancelable(false);
+                dialog.show();
+                A11yLogger.log("XServerDisplay", "a11y failure dialog shown: " + reason);
+            } catch (Throwable t) {
+                A11yLogger.error("XServerDisplay", "a11y failure dialog failed", t);
+            }
+        });
     }
 
     private void setupUI() {

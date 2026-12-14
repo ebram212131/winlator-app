@@ -17,6 +17,7 @@ import com.winlator.core.FileUtils;
 import com.winlator.core.GeneralComponents;
 import com.winlator.core.LocaleHelper;
 import com.winlator.core.ProcessHelper;
+import com.winlator.core.TarCompressorUtils;
 import com.winlator.widget.LogView;
 import com.winlator.xconnector.UnixSocketConfig;
 import com.winlator.xenvironment.EnvironmentComponent;
@@ -138,6 +139,56 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
             String sockBin = rootDir + "/usr/local/bin/wine-a11y-sock";
             String agentExe = rootDir + "/usr/local/bin/wine-a11y-bridge.exe";
             String agent32Exe = rootDir + "/usr/local/bin/wine-a11y-bridge32.exe";
+            // v11.18: SELF-HEAL. The a11y binaries ship inside
+            // assets/rootfs_patches.tzst, which applyGeneralPatches() only
+            // re-extracts when the app or rootfs version changes — and which
+            // a container restore/import or a failed extraction can leave
+            // MISSING. A missing wine-a11y-sock used to mean a silent
+            // "Cannot run program ... wine-a11y-sock" and a whole session
+            // without accessibility, even though the user explicitly ticked
+            // the accessibility switch. Repair it right here: extract just
+            // the wine-a11y-* entries from the tzst into the rootfs, then
+            // verify. If they are still missing, fail LOUDLY — the user gets
+            // a dialog and a spoken announcement (see
+            // AccessibilitySupervisor.notifyLaunchFailure) — instead of a
+            // silent session without accessibility.
+            boolean sockOk = new File(sockBin).exists();
+            boolean agentOk = new File(agentExe).exists();
+            boolean agent32Ok = new File(agent32Exe).exists();
+            if (!sockOk || !agentOk || !agent32Ok) {
+                A11yLogger.warn("A11yLaunch", "self-heal: a11y binaries missing (sock=" + sockOk
+                    + " agent64=" + agentOk + " agent32=" + agent32Ok
+                    + ") — extracting wine-a11y-* from assets/rootfs_patches.tzst");
+                boolean extractOk = TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD,
+                        environment.getContext(), "rootfs_patches.tzst", rootDir,
+                        (file, size) -> (file != null && file.getPath().contains("wine-a11y-")) ? file : null);
+                FileUtils.chmod(new File(sockBin), 0755);
+                FileUtils.chmod(new File(agentExe), 0755);
+                FileUtils.chmod(new File(agent32Exe), 0755);
+                sockOk = new File(sockBin).exists();
+                agentOk = new File(agentExe).exists();
+                agent32Ok = new File(agent32Exe).exists();
+                A11yLogger.log("A11yLaunch", "self-heal extract=" + extractOk
+                    + " sock=" + sockOk + " agent64=" + agentOk + " agent32=" + agent32Ok);
+            }
+            if (!sockOk || !agentOk || !agent32Ok) {
+                // Do NOT try to exec a binary that is not there. Tell the
+                // user clearly (dialog + TTS) that accessibility cannot
+                // start — they explicitly enabled it — and return WITHOUT
+                // creating the gate latch, so the guest program still
+                // launches (waitForA11ySupervisorReady() returns at once).
+                String reason = "Required accessibility files are missing from this container "
+                    + "(wine-a11y-sock=" + sockOk + ", wine-a11y-bridge.exe=" + agentOk
+                    + ", wine-a11y-bridge32.exe=" + agent32Ok
+                    + ") and automatic repair from the app assets failed. "
+                    + "Update/reinstall the app, then open the container again.";
+                String spoken = "Accessibility failed to start. The program will run without accessibility.";
+                A11yLogger.warn("A11yLaunch", "self-heal FAILED: a11y binaries still missing after extraction "
+                    + "— reporting to the user and starting the guest program without a11y");
+                AccessibilitySupervisor.getInstance().notifyLaunchFailure(reason, spoken);
+                A11yLogger.log("A11yLaunch", "GATE: a11y binaries missing — guest program starts without waiting (no a11y this session)");
+                return;
+            }
             String logPath = A11yLogger.getLogFilePath();
             if (logPath == null) logPath = rootDir + "/a11y-supervisor.log";
             final String flogPath = logPath;
@@ -273,7 +324,14 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
         if (a11yReadyOk) {
             A11yLogger.log("A11yLaunch", "GATE: a11y supervisor READY (socket bound, agents spawned) — starting the guest program now");
         } else {
-            A11yLogger.warn("A11yLaunch", "GATE: wine-a11y-sock exited before READY — starting the guest program anyway (no a11y this session)");
+            A11yLogger.warn("A11yLaunch", "GATE: wine-a11y-sock exited before READY — reporting to the user; starting the guest program (no a11y this session)");
+            // v11.18 — the user explicitly enabled accessibility: never fail
+            // silently. Loud, understandable report (dialog + TTS).
+            String reason = "The accessibility server (wine-a11y-sock) exited before it became ready — "
+                + "the socket was not bound or the Wine accessibility agents failed to start. "
+                + "Check the a11y log (logs/a11y.log) for the exact error.";
+            String spoken = "Accessibility failed to start. The program will run without accessibility.";
+            AccessibilitySupervisor.getInstance().notifyLaunchFailure(reason, spoken);
         }
     }
 

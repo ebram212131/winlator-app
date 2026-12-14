@@ -82,7 +82,21 @@ public final class AccessibilitySupervisor {
         void speak(String text);
     }
 
+    /**
+     * v11.18 — listener for LOUD a11y launch failures. The host activity
+     * registers an implementation that shows a clear dialog to the user
+     * (the user explicitly ticked the accessibility switch, so a silent
+     * session without accessibility is NOT acceptable).
+     */
+    public interface LaunchFailureListener {
+        void onA11yLaunchFailure(String reason);
+    }
+
     private SpeechSink speechSink;
+    private volatile LaunchFailureListener launchFailureListener;
+    /** Failure speech queued until the speech sink is ready (Prism init runs
+     * in a background thread and can finish AFTER the failure happened). */
+    private volatile String pendingFailureSpeech;
 
     public static AccessibilitySupervisor getInstance() {
         synchronized (lock) {
@@ -93,6 +107,57 @@ public final class AccessibilitySupervisor {
 
     public void setSpeechSink(SpeechSink sink) {
         this.speechSink = sink;
+        // v11.18 — if the a11y stack failed BEFORE the speech sink was ready,
+        // speak the queued failure announcement now: the user must hear that
+        // accessibility is not running (they enabled it explicitly).
+        String pending = pendingFailureSpeech;
+        if (sink != null && pending != null) {
+            pendingFailureSpeech = null;
+            try {
+                A11yLogger.log(TAG, "speaking queued a11y launch failure announcement");
+                sink.speak(pending);
+            } catch (Throwable t) {
+                A11yLogger.error(TAG, "queued failure speak failed", t);
+            }
+        }
+    }
+
+    /** Register the host-side listener that surfaces the failure to the user. */
+    public void setLaunchFailureListener(LaunchFailureListener listener) {
+        this.launchFailureListener = listener;
+    }
+
+    /**
+     * v11.18 — report an a11y launch failure LOUDLY:
+     * 1. fire the host listener (XServerDisplayActivity shows a dialog on the
+     *    UI thread), and
+     * 2. queue the spoken announcement — spoken immediately if the speech
+     *    sink already exists, otherwise as soon as setSpeechSink() provides
+     *    one (Prism init may still be running).
+     */
+    public void notifyLaunchFailure(String reason, String spokenText) {
+        A11yLogger.warn(TAG, "a11y LAUNCH FAILURE: " + reason);
+        pendingFailureSpeech = (spokenText != null ? spokenText : "Accessibility failed to start.");
+        LaunchFailureListener l = launchFailureListener;
+        if (l != null) {
+            try {
+                l.onA11yLaunchFailure(reason);
+            } catch (Throwable t) {
+                A11yLogger.error(TAG, "launch failure listener threw", t);
+            }
+        } else {
+            A11yLogger.warn(TAG, "no launch failure listener registered — failure only logged/spoken");
+        }
+        SpeechSink s = speechSink;
+        if (s != null) {
+            String text = pendingFailureSpeech;
+            pendingFailureSpeech = null;
+            try {
+                s.speak(text);
+            } catch (Throwable t) {
+                A11yLogger.error(TAG, "failure speak failed", t);
+            }
+        }
     }
 
     /**
