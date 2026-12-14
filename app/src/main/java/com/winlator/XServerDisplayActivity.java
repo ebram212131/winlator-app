@@ -348,6 +348,11 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
     @Override
     protected void onDestroy() {
         winHandler.stop();
+        // v11.19 — stop the a11y client for THIS session only (owner-guarded):
+        // if this activity is being destroyed because a new session replaced
+        // it, the newer session already took ownership and this call is
+        // ignored — exactly the fix for the connect/drop restart loop.
+        AccessibilitySupervisor.getInstance().stop(this);
         if (environment != null) environment.stopEnvironmentComponents();
         ForegroundService.stopSession(this);
         super.onDestroy();
@@ -589,7 +594,11 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
             // the UI thread + spoken announcement) instead of silently
             // starting the session without accessibility.
             supervisor.setLaunchFailureListener((reason) -> showA11yFailureDialog(reason));
-            supervisor.start(rootPath);
+            // v11.19 — owner-token lifecycle: THIS activity instance owns the
+            // client loop. A superseded (destroyed) activity's stop() is
+            // ignored by the supervisor, so the restart overlap can no longer
+            // tear down the new session's accessibility client.
+            supervisor.start(rootPath, this);
             A11yLogger.log("XServerDisplay", "client connect loop running, socket path: " + supervisor.getSocketPath());
             // Init Prism + set speech sink in a background thread (Prism
             // init takes 10+ seconds; don't block the launch on it).

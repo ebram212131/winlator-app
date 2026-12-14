@@ -29,17 +29,40 @@ import java.util.Map;
 
 public class GuestProgramLauncherComponent extends EnvironmentComponent {
     private String guestExecutable;
-    private static int pid = -1;
-    private static int a11ySockPid = -1;  // wine-a11y-sock process (accessibility supervisor)
+    // v11.19 — these were STATIC (pid, a11ySockPid, gate latch): when the
+    // app restarts the session (restartActivity / wineprefix update), the
+    // OLD activity's onDestroy ran AFTER the new session had launched its
+    // supervisor + guest, and its stop() then killed the NEW session's
+    // processes through the shared static pids — the SIGKILL (exitCode=137)
+    // connect/drop loop the user reported. They are per-instance now, so a
+    // dying activity can only ever touch its own session's processes.
+    private int pid = -1;
+    private int a11ySockPid = -1;  // wine-a11y-sock process (accessibility supervisor)
     // v11.17 launch gate — released when wine-a11y-sock writes its READY line
     // (socket bound + Wine agents spawned) or when the supervisor exits.
-    private static java.util.concurrent.CountDownLatch a11yReadyLatch;
-    private static volatile boolean a11yReadyOk;
+    private java.util.concurrent.CountDownLatch a11yReadyLatch;
+    private volatile boolean a11yReadyOk;
     private EnvVars envVars;
     private String box64Preset = Box64Preset.CONSERVATIVE;
     private boolean accessibilityEnabled = false;
     private Callback<Integer> terminationCallback;
     private static final Object lock = new Object();
+
+    // --- v11.19 keeper loop for the supervisor PROCESS itself -------------
+    // An unexpected supervisor death mid-session (crash, OOM kill, stray
+    // SIGKILL) is repaired by relaunching it (bounded), instead of leaving
+    // the session silently without accessibility. AGENTS_FAILED from the C
+    // keeper loop triggers the same bounded restart (a fresh supervisor has
+    // a fresh respawn budget for the agents).
+    private volatile java.lang.Process a11yProcess;
+    private volatile boolean a11yStopping = false;      // teardown in progress — do NOT relaunch
+    private boolean a11yRelaunchPending = false;        // a relaunch is already scheduled/running
+    private boolean a11yFailureReported = false;        // loud failure dialog shown once
+    private int a11yRelaunchCount = 0;
+    private static final int A11Y_MAX_RELAUNCH = 3;
+    private File a11yRootDir;                           // snapshot for relaunches
+    private String a11ySocketPath;
+    private EnvVars a11yEnvSnapshot;
 
     public void setAccessibilityEnabled(boolean enabled) {
         this.accessibilityEnabled = enabled;
@@ -58,15 +81,56 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
     @Override
     public void stop() {
         synchronized (lock) {
-            if (a11ySockPid != -1) {
-                try { Process.killProcess(a11ySockPid); } catch (Throwable ignored) {}
-                a11ySockPid = -1;
-            }
+            // v11.19 — mark teardown FIRST so no watcher relaunches anything
+            // while we are deliberately stopping the stack.
+            a11yStopping = true;
+            stopA11ySupervisorProcess("session stop");
             if (pid != -1) {
                 Process.killProcess(pid);
                 pid = -1;
             }
         }
+    }
+
+    /**
+     * v11.19 — graceful supervisor teardown. destroy() sends SIGTERM, which
+     * wine-a11y-sock handles by stopping the poll loop and running its OWN
+     * cleanup: SIGTERM to the Wine agents, wait, SIGKILL leftovers, unlink
+     * socket + lock. This is what fixes the orphaned-agent leak: the old
+     * code called Process.killProcess() (SIGKILL) directly, so the C cleanup
+     * never ran, the agents were orphaned and the socket file was left
+     * stale behind every session. SIGKILL only as the bounded last resort.
+     */
+    private void stopA11ySupervisorProcess(String why) {
+        java.lang.Process p = a11yProcess;
+        a11yProcess = null;
+        if (p == null) {
+            if (a11ySockPid != -1) {
+                try { Process.killProcess(a11ySockPid); } catch (Throwable ignored) {}
+            }
+            a11ySockPid = -1;
+            return;
+        }
+        try { p.destroy(); } catch (Throwable ignored) {} // SIGTERM — clean C-side shutdown
+        long deadline = android.os.SystemClock.elapsedRealtime() + 4000;
+        boolean exited = false;
+        while (android.os.SystemClock.elapsedRealtime() < deadline) {
+            try {
+                p.exitValue();
+                exited = true;
+                break;
+            } catch (IllegalThreadStateException stillRunning) {
+                try { Thread.sleep(100); } catch (InterruptedException ie) { break; }
+            }
+        }
+        if (!exited) {
+            A11yLogger.warn("A11yLaunch", "wine-a11y-sock did not exit after SIGTERM (" + why
+                    + ") — SIGKILL as the bounded last resort");
+            try { p.destroyForcibly(); } catch (Throwable ignored) {}
+        } else {
+            A11yLogger.log("A11yLaunch", "wine-a11y-sock stopped cleanly (" + why + ")");
+        }
+        a11ySockPid = -1;
     }
 
     public Callback<Integer> getTerminationCallback() {
@@ -189,23 +253,54 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
                 A11yLogger.log("A11yLaunch", "GATE: a11y binaries missing — guest program starts without waiting (no a11y this session)");
                 return;
             }
-            String logPath = A11yLogger.getLogFilePath();
-            if (logPath == null) logPath = rootDir + "/a11y-supervisor.log";
-            final String flogPath = logPath;
             A11yLogger.log("A11yLaunch", "sockBin exists=" + new File(sockBin).exists());
             A11yLogger.log("A11yLaunch", "agent64 exists=" + new File(agentExe).exists());
             A11yLogger.log("A11yLaunch", "agent32 exists=" + new File(agent32Exe).exists());
+            // v11.19 — remember the launch context so the keeper loop can
+            // relaunch the supervisor mid-session with the exact same setup.
+            a11yRootDir = rootDir;
+            a11ySocketPath = socketPath;
+            a11yEnvSnapshot = new EnvVars();
+            a11yEnvSnapshot.putAll(envVars);
+            // Fresh gate for this launch; the watcher thread releases it.
+            a11yReadyLatch = new java.util.concurrent.CountDownLatch(1);
+            a11yReadyOk = false;
+            startSupervisorProcess();
+        } catch (Throwable t) {
+            A11yLogger.error("A11yLaunch", "launchA11ySupervisor FAILED", t);
+            // Never leave the v11.17 launch gate stuck: if anything failed
+            // after the latch was created but before the stdout watcher took
+            // over, release it here so the guest program still starts.
+            java.util.concurrent.CountDownLatch l = a11yReadyLatch;
+            if (l != null) l.countDown();
+        }
+    }
+
+    /**
+     * Build the command and start ONE wine-a11y-sock incarnation, wiring the
+     * stdout watcher (tee into the a11y log + READY gate + AGENTS_FAILED
+     * handling) and the exit watcher (the v11.19 keeper loop). Used by the
+     * initial gated launch AND by mid-session relaunches — same command, same
+     * env snapshot, same log.
+     */
+    private void startSupervisorProcess() {
+        try {
+            File rootDir = a11yRootDir;
+            String socketPath = a11ySocketPath;
+            String logPath = A11yLogger.getLogFilePath();
+            if (logPath == null) logPath = rootDir + "/a11y-supervisor.log";
+            final String flogPath = logPath;
             java.util.List<String> cmd = new java.util.ArrayList<>();
-            cmd.add(sockBin);
+            cmd.add(rootDir + "/usr/local/bin/wine-a11y-sock");
             // SERVER mode: wine-a11y-sock binds the socket file itself, so the
             // "connect: No such file or directory" failure of the old Java-bind
             // design (LocalServerSocket(String) binds the ABSTRACT namespace —
             // no filesystem socket file is ever created) cannot happen. Agents
             // spawn right after bind, before any client connects.
             cmd.add("--sock"); cmd.add(socketPath);
-            cmd.add("--wine"); cmd.add(runnerScript.getAbsolutePath());
-            cmd.add("--agent"); cmd.add(agentExe);
-            cmd.add("--agent32"); cmd.add(agent32Exe);
+            cmd.add("--wine"); cmd.add(rootDir + "/usr/local/bin/wine-a11y-runner.sh");
+            cmd.add("--agent"); cmd.add(rootDir + "/usr/local/bin/wine-a11y-bridge.exe");
+            cmd.add("--agent32"); cmd.add(rootDir + "/usr/local/bin/wine-a11y-bridge32.exe");
             cmd.add("--log"); cmd.add(flogPath);
             A11yLogger.log("A11yLaunch", "command: " + String.join(" ", cmd));
             ProcessBuilder pb = new ProcessBuilder(cmd).directory(rootDir);
@@ -221,22 +316,24 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
             // system libc, NOT the container rootfs's libc.so (which is a linker
             // script and causes "bad ELF magic"). The runner script restores
             // these paths for the wine subprocess.
-            for (String name : envVars) {
+            for (String name : a11yEnvSnapshot) {
                 if (name.equals("LD_LIBRARY_PATH") || name.equals("BOX64_LD_LIBRARY_PATH")) {
                     A11yLogger.log("A11yLaunch", "  skipping " + name + " (would break wine-a11y-sock)");
                     continue;
                 }
-                pbEnv.put(name, envVars.get(name));
+                pbEnv.put(name, a11yEnvSnapshot.get(name));
             }
             A11yLogger.log("A11yLaunch", "wine-a11y-sock env: LD_LIBRARY_PATH and BOX64_LD_LIBRARY_PATH removed (runner script sets them for wine)");
-            // Fresh gate for this launch; the watcher thread releases it.
-            a11yReadyLatch = new java.util.concurrent.CountDownLatch(1);
-            a11yReadyOk = false;
             java.lang.Process process = pb.start();
-            java.lang.reflect.Field pidField = process.getClass().getDeclaredField("pid");
-            pidField.setAccessible(true);
-            a11ySockPid = pidField.getInt(process);
-            pidField.setAccessible(false);
+            a11yProcess = process;
+            try {
+                java.lang.reflect.Field pidField = process.getClass().getDeclaredField("pid");
+                pidField.setAccessible(true);
+                a11ySockPid = pidField.getInt(process);
+                pidField.setAccessible(false);
+            } catch (Throwable t) {
+                A11yLogger.warn("A11yLaunch", "pid reflection failed (keeper loop still works): " + t);
+            }
             if (a11ySockPid > 0) {
                 A11yLogger.log("A11yLaunch", "wine-a11y-sock launched OK pid=" + a11ySockPid + " log=" + logPath);
             } else {
@@ -246,6 +343,8 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
             // single "READY" line ONLY after it has bound the filesystem
             // socket and fork+execvp'd the Wine agents. Every line is teed
             // into the a11y log so diagnostics stay in one place.
+            // v11.19: AGENTS_FAILED (the C keeper loop exhausted an agent
+            // slot) triggers a bounded supervisor restart here.
             final java.io.InputStream sockOut = process.getInputStream();
             new Thread(() -> {
                 try (java.io.BufferedReader br = new java.io.BufferedReader(
@@ -260,6 +359,9 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
                             A11yLogger.log("A11yLaunch", "watcher: READY from wine-a11y-sock (socket bound + agents spawned)");
                             java.util.concurrent.CountDownLatch l = a11yReadyLatch;
                             if (l != null) l.countDown();
+                        } else if (line.contains("AGENTS_FAILED")) {
+                            A11yLogger.warn("A11yLaunch", "watcher: AGENTS_FAILED from wine-a11y-sock (agent keeper loop exhausted)");
+                            handleAgentsFailed();
                         }
                     }
                 } catch (Throwable t) {
@@ -271,9 +373,10 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
                 }
             }, "a11y-sock-stdout").start();
             final int fpid = a11ySockPid;
+            final java.lang.Process fprocess = process;
             new Thread(() -> {
                 try {
-                    int exitCode = process.waitFor();
+                    int exitCode = fprocess.waitFor();
                     A11yLogger.log("A11yLaunch", "wine-a11y-sock EXITED pid=" + fpid + " exitCode=" + exitCode);
                     File lf = new File(flogPath);
                     if (lf.exists()) {
@@ -283,17 +386,113 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
                             A11yLogger.log("A11yLaunch", "supervisor log tail:\n" + new String(buf));
                         }
                     }
+                    // v11.19 — clear the dead incarnation so the keeper loop
+                    // can tell "unexpected exit" from "deliberate stop".
+                    if (a11yProcess == fprocess) a11yProcess = null;
+                    handleSupervisorExit(exitCode);
                 } catch (Throwable t) {
                     A11yLogger.error("A11yLaunch", "waitFor failed", t);
                 }
             }, "a11y-sock-wait").start();
         } catch (Throwable t) {
-            A11yLogger.error("A11yLaunch", "launchA11ySupervisor FAILED", t);
-            // Never leave the v11.17 launch gate stuck: if anything failed
-            // after the latch was created but before the stdout watcher took
-            // over, release it here so the guest program still starts.
+            A11yLogger.error("A11yLaunch", "startSupervisorProcess FAILED", t);
             java.util.concurrent.CountDownLatch l = a11yReadyLatch;
             if (l != null) l.countDown();
+        }
+    }
+
+    /**
+     * v11.19 keeper loop for the supervisor PROCESS. An unexpected exit
+     * mid-session (crash, OOM kill, stray SIGKILL — the exitCode=137 the
+     * user's log showed) is repaired by relaunching it, bounded by
+     * A11Y_MAX_RELAUNCH; once the budget is spent the failure is reported
+     * LOUDLY (dialog + TTS) instead of leaving the session silently without
+     * accessibility. Deliberate teardown (a11yStopping) never relaunches.
+     */
+    private void handleSupervisorExit(int exitCode) {
+        boolean doRelaunch = false;
+        String why = "supervisor exited (code " + exitCode + ")";
+        synchronized (lock) {
+            if (a11yStopping || a11yRelaunchPending || a11yProcess != null) {
+                A11yLogger.log("A11yLaunch", "keeper: supervisor exit observed — no relaunch needed (stopping="
+                        + a11yStopping + ", pending=" + a11yRelaunchPending + ", newProcess=" + (a11yProcess != null) + ")");
+                return;
+            }
+            if (a11yRelaunchCount >= A11Y_MAX_RELAUNCH) {
+                if (!a11yFailureReported) {
+                    a11yFailureReported = true;
+                    String reason = "The accessibility server (wine-a11y-sock) exited (code " + exitCode
+                        + ") and the automatic restarts were exhausted (max " + A11Y_MAX_RELAUNCH + "). "
+                        + "Check logs/a11y.log for the underlying error.";
+                    String spoken = "Accessibility stopped. The program will continue without it.";
+                    AccessibilitySupervisor.getInstance().notifyLaunchFailure(reason, spoken);
+                }
+                return;
+            }
+            a11yRelaunchCount++;
+            a11yRelaunchPending = true;
+            doRelaunch = true;
+        }
+        if (doRelaunch) {
+            A11yLogger.warn("A11yLaunch", "SELF-HEAL: " + why + " — relaunching wine-a11y-sock (attempt "
+                    + a11yRelaunchCount + "/" + A11Y_MAX_RELAUNCH + ")");
+            relaunchA11ySupervisor(why);
+        }
+    }
+
+    /**
+     * v11.19 — the C keeper loop exhausted an agent slot's respawn budget
+     * (the agent keeps dying — usually a broken wine/X environment). A fresh
+     * supervisor means a fresh respawn budget, so restart the whole
+     * supervisor while the relaunch budget allows; report loudly once the
+     * budget is spent. Deliberate teardown never restarts.
+     */
+    private void handleAgentsFailed() {
+        boolean doRestart = false;
+        synchronized (lock) {
+            if (a11yStopping || a11yRelaunchPending) return;
+            if (a11yRelaunchCount >= A11Y_MAX_RELAUNCH) {
+                if (!a11yFailureReported) {
+                    a11yFailureReported = true;
+                    String reason = "The Wine accessibility agents (wine-a11y-bridge) kept exiting and the "
+                        + "supervisor gave up restarting them. Automatic supervisor restarts are exhausted too. "
+                        + "Check logs/a11y.log for the underlying error.";
+                    String spoken = "Accessibility agents stopped. Automatic restarts exhausted.";
+                    AccessibilitySupervisor.getInstance().notifyLaunchFailure(reason, spoken);
+                }
+                return;
+            }
+            a11yRelaunchCount++;
+            a11yRelaunchPending = true;
+            doRestart = true;
+        }
+        if (doRestart) {
+            A11yLogger.warn("A11yLaunch", "SELF-HEAL: AGENTS_FAILED — restarting the supervisor (attempt "
+                    + a11yRelaunchCount + "/" + A11Y_MAX_RELAUNCH + ")");
+            synchronized (lock) {
+                // Graceful SIGTERM first: the current incarnation cleans its
+                // children up; the pending flag keeps its exit watcher quiet.
+                stopA11ySupervisorProcess("agents failed");
+            }
+            relaunchA11ySupervisor("agents failed");
+        }
+    }
+
+    /** v11.19 — one bounded self-heal relaunch of the supervisor. */
+    private void relaunchA11ySupervisor(String why) {
+        try {
+            // Remove any stale socket file a SIGKILLed incarnation may have
+            // left; the fresh supervisor unlinks it at bind anyway, but a
+            // clean slate makes the client's reconnect deterministic.
+            if (a11ySocketPath != null) new File(a11ySocketPath).delete();
+            startSupervisorProcess();
+            A11yLogger.log("A11yLaunch", "SELF-HEAL: wine-a11y-sock relaunched OK after " + why);
+        } catch (Throwable t) {
+            A11yLogger.error("A11yLaunch", "SELF-HEAL: relaunch failed after " + why, t);
+        } finally {
+            synchronized (lock) {
+                a11yRelaunchPending = false;
+            }
         }
     }
 
@@ -375,6 +574,11 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
             // waiting (launch failure is logged by launchA11ySupervisor).
             a11yReadyLatch = null;
             a11yReadyOk = false;
+            // v11.19 — fresh keeper-loop state for this session.
+            a11yStopping = false;
+            a11yRelaunchPending = false;
+            a11yFailureReported = false;
+            a11yRelaunchCount = 0;
             launchA11ySupervisor(rootDir, socketPath, envVars);
             // v11.17 — "socket first, then the program": the guest program
             // (desktop or the selected file) starts only after wine-a11y-sock

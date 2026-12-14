@@ -68,14 +68,35 @@ public final class AccessibilitySupervisor {
     /** Delay between connect attempts (event-driven retry, no fixed timeout). */
     private static final long CONNECT_RETRY_MS = 250;
 
+    /** v11.19 keeper loop (user request: "حلقه نگهدارنده"): the client pings
+     * the C supervisor over the socket every KEEPALIVE_INTERVAL_MS; if no
+     * pong arrives within KEEPALIVE_LIVENESS_MS the link is considered dead
+     * and is rebuilt (close → event-driven reconnect). These are LINK
+     * LIVENESS budgets, not startup waits — the connect loop still retries
+     * with NO fixed timeout. */
+    private static final long KEEPALIVE_INTERVAL_MS = 5000;
+    private static final long KEEPALIVE_LIVENESS_MS = 15000;
+
     private static AccessibilitySupervisor instance;
     private static final Object lock = new Object();
 
     private volatile LocalSocket socket;
     private Thread connectThread;
+    private Thread keepaliveThread;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private volatile boolean connected = false;
     private String currentSocketPath;
+
+    /** v11.19 — the session (activity) that owns the client loop. start()
+     * from a NEWER owner replaces the loop; stop() from an OLDER owner is
+     * IGNORED, so a dying activity can never tear down the new session's
+     * accessibility client (the restart-overlap bug behind the
+     * "connects, then drops, over and over" report). */
+    private volatile Object owner;
+
+    /** v11.19 — last pong (or connect) time, ms; drives the keeper loop. */
+    private volatile long lastPongMs;
+    private long pingId = 0;
 
     public interface SpeechSink {
         /** Called when a11y events arrive and we want to speak them via Prism. */
@@ -183,29 +204,81 @@ public final class AccessibilitySupervisor {
      *                          directory on the host filesystem.
      */
     public void start(String containerRootPath) {
-        if (running.getAndSet(true)) {
-            A11yLogger.log(TAG, "start: already running on " + currentSocketPath);
-            return;
-        }
-        currentSocketPath = socketPath(containerRootPath);
-        A11yLogger.log(TAG, "start: Java client side up; will connect to the C server socket at "
-                + currentSocketPath + " (event-driven retry, no fixed timeout)");
-        connectThread = new Thread(this::connectLoop, "a11y-bridge-connect");
-        connectThread.setDaemon(true);
-        connectThread.start();
+        start(containerRootPath, null);
     }
 
-    /** Stop the supervisor and close everything. */
+    /**
+     * Start (or take over) the Java client side for the given owner session.
+     * v11.19 — owner-token lifecycle:
+     *   • same owner + same path + already running → no-op;
+     *   • a DIFFERENT owner or a different container root replaces the old
+     *     loop (the old code kept the previous session's loop and socket
+     *     path silently, which left sessions talking to the wrong socket);
+     *   • the keeper (keepalive) thread is (re)started with the loop.
+     */
+    public void start(String containerRootPath, Object ownerToken) {
+        synchronized (lock) {
+            if (running.get()
+                    && owner != null && owner == ownerToken
+                    && currentSocketPath != null && containerRootPath != null
+                    && currentSocketPath.equals(socketPath(containerRootPath))) {
+                A11yLogger.log(TAG, "start: already running for this owner on " + currentSocketPath);
+                return;
+            }
+            if (running.get()) {
+                A11yLogger.log(TAG, "start: replacing existing client loop (owner/path changed)");
+                stopInternal("start: owner/path change");
+            }
+            owner = ownerToken;
+            currentSocketPath = socketPath(containerRootPath);
+            running.set(true);
+            A11yLogger.log(TAG, "start: Java client side up; will connect to the C server socket at "
+                    + currentSocketPath + " (event-driven retry, no fixed timeout)");
+            connectThread = new Thread(this::connectLoop, "a11y-bridge-connect");
+            connectThread.setDaemon(true);
+            connectThread.start();
+            keepaliveThread = new Thread(this::keepaliveLoop, "a11y-bridge-keepalive");
+            keepaliveThread.setDaemon(true);
+            keepaliveThread.start();
+        }
+    }
+
+    /** Stop the supervisor and close everything (unowned — full stop). */
     public void stop() {
-        if (!running.getAndSet(false)) return;
+        stop(null);
+    }
+
+    /**
+     * v11.19 — owner-guarded stop: only the CURRENT owner may stop the
+     * client. A destroyed-but-superseded activity therefore cannot kill the
+     * accessibility client of the session that replaced it.
+     */
+    public void stop(Object ownerToken) {
+        synchronized (lock) {
+            if (ownerToken != null && owner != null && ownerToken != owner) {
+                A11yLogger.log(TAG, "stop: IGNORED — " + ownerToken.getClass().getSimpleName()
+                        + " is not the current owner; the newer session keeps its accessibility client");
+                return;
+            }
+            owner = null;
+            if (running.get()) stopInternal("stop");
+        }
+    }
+
+    private void stopInternal(String why) {
+        running.set(false);
         connected = false;
         Thread t = connectThread;
-        if (t != null) t.interrupt();
         connectThread = null;
+        if (t != null) t.interrupt();
+        Thread k = keepaliveThread;
+        keepaliveThread = null;
+        if (k != null) k.interrupt();
         closeSocket();
         if (speechSink instanceof PrismSpeechSink) {
             try { ((PrismSpeechSink) speechSink).stop(); } catch (Throwable ignored) {}
         }
+        A11yLogger.log(TAG, "supervisor client stopped" + (why != null ? " (" + why + ")" : ""));
         Log.i(TAG, "Supervisor stopped");
     }
 
@@ -252,6 +325,7 @@ public final class AccessibilitySupervisor {
             }
             socket = s;
             connected = true;
+            lastPongMs = System.currentTimeMillis();
             try {
                 readLoop(s);
             } finally {
@@ -267,10 +341,63 @@ public final class AccessibilitySupervisor {
         A11yLogger.log(TAG, "connectLoop: exiting (running=false)");
     }
 
+    /**
+     * v11.19 keeper loop for the client link. Pings the C supervisor every
+     * KEEPALIVE_INTERVAL_MS (the supervisor answers pongs itself, without
+     * fanning out to the Wine agents). When pongs stop arriving for
+     * KEEPALIVE_LIVENESS_MS — or a ping write fails — the link is closed so
+     * the connect loop rebuilds it: a half-dead connection can no longer sit
+     * silently "connected" while nothing flows.
+     */
+    private void keepaliveLoop() {
+        A11yLogger.log(TAG, "keepalive: keeper loop running (ping every " + KEEPALIVE_INTERVAL_MS
+                + "ms, liveness budget " + KEEPALIVE_LIVENESS_MS + "ms)");
+        while (running.get()) {
+            try {
+                Thread.sleep(KEEPALIVE_INTERVAL_MS);
+            } catch (InterruptedException ie) {
+                return;
+            }
+            if (!running.get() || !connected) {
+                // Disconnected: keep the liveness clock pinned so the budget
+                // is not falsely consumed while the connect loop retries.
+                lastPongMs = System.currentTimeMillis();
+                continue;
+            }
+            LocalSocket s = socket;
+            if (s == null) {
+                lastPongMs = System.currentTimeMillis();
+                continue;
+            }
+            long now = System.currentTimeMillis();
+            if (now - lastPongMs > KEEPALIVE_LIVENESS_MS) {
+                A11yLogger.warn(TAG, "keepalive: no pong for " + (now - lastPongMs)
+                        + "ms — link considered dead, rebuilding it");
+                connected = false;
+                closeSocket();
+                lastPongMs = System.currentTimeMillis();
+                continue;
+            }
+            long id = ++pingId;
+            try {
+                java.io.OutputStream os = s.getOutputStream();
+                os.write(("{\"id\":" + id + ",\"cmd\":\"ping\"}\n").getBytes(StandardCharsets.UTF_8));
+                os.flush();
+            } catch (IOException e) {
+                A11yLogger.warn(TAG, "keepalive: ping write failed (" + e.getMessage() + ") — rebuilding link");
+                connected = false;
+                closeSocket();
+                lastPongMs = System.currentTimeMillis();
+            }
+        }
+        A11yLogger.log(TAG, "keepalive: exiting (running=false)");
+    }
+
     /** Read JSON lines from the C supervisor until EOF/error. */
     private void readLoop(LocalSocket s) {
         A11yLogger.log(TAG, "readLoop: CONNECTED to wine-a11y-sock server at " + currentSocketPath
                 + " — bridge agents are served; speaking welcome");
+        lastPongMs = System.currentTimeMillis();
         try {
             speak("Accessibility bridge connected.");
         } catch (Throwable t) {
@@ -290,6 +417,12 @@ public final class AccessibilitySupervisor {
 
     private void processMessage(String line) {
         A11yLogger.log(TAG, "processMessage: RAW LINE from agent: " + line);
+        // v11.19 keeper loop — pong responses refresh the liveness clock and
+        // are not spoken.
+        if (line != null && line.contains("\"pong\"")) {
+            lastPongMs = System.currentTimeMillis();
+            return;
+        }
         String type = extractJsonField(line, "type");
         String event = extractJsonField(line, "event");
         String name  = extractJsonField(line, "name");
@@ -333,6 +466,14 @@ public final class AccessibilitySupervisor {
                 break;
             case "locationChange":
                 // Too noisy — skip.
+                break;
+            case "agentsFailed":
+                // v11.19 — the supervisor's keeper loop exhausted the respawn
+                // budget for an agent (it keeps dying). Say so out loud; the
+                // launcher component ALSO restarts the supervisor while its
+                // relaunch budget allows.
+                A11yLogger.warn(TAG, "processMessage: agentsFailed from supervisor");
+                speakText("Accessibility agents stopped. Restarting them.");
                 break;
             default:
                 // Unknown event — speak the name if we have one, as a
