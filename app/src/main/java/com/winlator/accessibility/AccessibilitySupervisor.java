@@ -121,20 +121,11 @@ public final class AccessibilitySupervisor {
         acceptThread.setDaemon(true);
         acceptThread.start();
         Log.i(TAG, "Supervisor started on Unix socket " + currentSocketPath);
-
-        // Give the user immediate audible feedback that accessibility is
-        // enabled, even before any guest-side orca-wine-bridge agent has
-        // had a chance to connect. This fixes the "I ticked the toggle but
-        // nothing happened" UX: the user now hears confirmation the moment
-        // the container starts. The speech goes through PrismSpeechSink,
-        // which auto-routes to TalkBack if TalkBack is running, else to
-        // Android TTS. Posted on the supervisor's start() thread, which is
-        // the UI thread when called from XServerDisplayActivity.setupXEnvironment().
-        try {
-            speak("Accessibility enabled.");
-        } catch (Throwable t) {
-            Log.w(TAG, "Welcome speak failed", t);
-        }
+        // The welcome speak is deferred to when wine-a11y-sock connects
+        // (handleClient) — that is the real signal that the agent is up.
+        // Speaking here would run on whatever thread start() was called
+        // from, which may not have a Looper (crash: "Can't toast on a
+        // thread that has not called Looper.prepare()").
     }
 
     /** Backward-compatible start() — only call after {@link #start(String)}. */
@@ -236,6 +227,18 @@ public final class AccessibilitySupervisor {
     }
 
     private void handleClient(LocalSocket client) {
+        Log.i(TAG, "Bridge connected: " + client.getFileDescriptor());
+        // wine-a11y-sock has connected — the accessibility supervisor is
+        // up and the agents are spawning. Speak a welcome so blind users
+        // hear confirmation that accessibility is active. This runs on
+        // the accept thread, not the UI thread, so we post the speak to
+        // the main handler if the speechSink needs it (PrismSpeechSink
+        // uses View.announceForAccessibility which requires the UI thread).
+        try {
+            speak("Accessibility bridge connected.");
+        } catch (Throwable t) {
+            Log.w(TAG, "Welcome speak failed", t);
+        }
         Thread reader = new Thread(() -> {
             try (BufferedReader br = new BufferedReader(new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
@@ -254,35 +257,74 @@ public final class AccessibilitySupervisor {
     }
 
     private void processMessage(String line) {
-        // Minimal JSON-ish parsing (avoid pulling a JSON lib just for this).
+        // The wine-a11y-bridge agents send JSON lines like:
+        //   {"type":"event","event":"focus","node":{"name":"OK","role":43,...}}
+        //   {"type":"event","event":"foreground","node":{"name":"Notepad",...}}
+        //   {"type":"event","event":"valueChange","node":{"name":"Volume","value":"50",...}}
+        //   {"id":1,"ok":true,"node":{...}}
+        //
+        // The existing extractJsonField() finds the first occurrence of
+        // "key":"value" or "key":number anywhere in the line, which works
+        // for the nested node fields since the top-level object doesn't
+        // duplicate them.
+        String type = extractJsonField(line, "type");
         String event = extractJsonField(line, "event");
-        String role  = extractJsonField(line, "role");
         String name  = extractJsonField(line, "name");
+        String value = extractJsonField(line, "value");
+        String role  = extractJsonField(line, "role");
+        String description = extractJsonField(line, "description");
 
+        // Response lines ("type" is absent, "id" is present) are
+        // request/reply pairs from the Orca extension protocol — we don't
+        // use them on Android, so ignore anything without an "event" field.
         if (event == null) return;
+
+        Log.d(TAG, "event=" + event + " name=" + name + " role=" + role + " value=" + value);
+
         switch (event) {
-            case "a11y-connected":
-                Log.i(TAG, "Accessibility agent connected");
-                // Speak with interrupt=true (handled by PrismSpeechSink).
-                speak("Accessibility bridge connected.");
-                break;
-            case "a11y-object-changed":
-            case "a11y-focus-changed":
+            case "focus":
+            case "foreground":
+                // Focus change or window came to foreground — speak the
+                // element name (or description if name is empty).
                 if (name != null && !name.isEmpty()) {
-                    Log.d(TAG, event + " role=" + role + " name=" + name);
-                    String text = (role != null && !role.isEmpty()) ? (role + " " + name) : name;
-                    // speechSink.speak() in PrismSpeechSink always uses
-                    // interrupt=true so the latest focused object is
-                    // announced immediately, cancelling stale speech.
-                    if (speechSink != null) speechSink.speak(text);
-                    else speak(text);
+                    speakText(name);
+                } else if (description != null && !description.isEmpty()) {
+                    speakText(description);
                 }
                 break;
-            case "a11y-exit":
-                Log.i(TAG, "Accessibility agent exiting");
+            case "valueChange":
+                // Value changed — speak name + new value.
+                if (name != null && !name.isEmpty()) {
+                    String text = (value != null && !value.isEmpty()) ? (name + " " + value) : name;
+                    speakText(text);
+                }
+                break;
+            case "menuStart":
+            case "menuEnd":
+                // Menu events — speak the menu item name if present.
+                if (name != null && !name.isEmpty()) {
+                    speakText(name);
+                }
+                break;
+            case "locationChange":
+                // Too noisy — skip.
                 break;
             default:
-                Log.d(TAG, "Unknown event: " + line);
+                // Unknown event — speak the name if we have one, as a
+                // best-effort catch-all.
+                if (name != null && !name.isEmpty()) {
+                    speakText(name);
+                }
+                break;
+        }
+    }
+
+    /** Speak text via the speech sink, handling the no-sink case. */
+    private void speakText(String text) {
+        if (speechSink != null) {
+            speechSink.speak(text);
+        } else {
+            speak(text);
         }
     }
 

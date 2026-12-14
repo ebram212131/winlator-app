@@ -134,12 +134,23 @@ public final class PrismSpeechSink implements AccessibilitySupervisor.SpeechSink
         // accessibility layer so TalkBack speaks it. This is the "use
         // TalkBack if TalkBack is on" half of the auto-selection policy.
         // No parallel TTS — TalkBack owns the speech output.
+        //
+        // View.announceForAccessibility MUST be called on the UI thread.
+        // speak() may be called from the accessibility supervisor's accept
+        // thread, so we post to the View's UI thread via view.post().
         if (announcementView != null && isScreenReaderActive()) {
             try {
-                announcementView.announceForAccessibility(text);
+                announcementView.post(() -> {
+                    try {
+                        announcementView.announceForAccessibility(text);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "announceForAccessibility failed, falling back to Prism TTS", t);
+                        speakViaPrism(text);
+                    }
+                });
                 return;
             } catch (Throwable t) {
-                Log.w(TAG, "announceForAccessibility failed, falling back to Prism TTS", t);
+                Log.w(TAG, "post announceForAccessibility failed, falling back to Prism TTS", t);
                 // fall through to the TTS path
             }
         }
